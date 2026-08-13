@@ -27,6 +27,8 @@ PRISTINE=$WORK/pristine
 
 GATES=components/qsim_core/qsim_gates.c
 MEASURE=components/qsim_core/qsim_measure.c
+PARSER=components/qasm_parser/qasm_parser.c
+RUNNER=components/qasm_parser/qasm_run.c
 
 killed=0
 survived=0
@@ -197,6 +199,93 @@ mutate "draws left unsorted" "$MEASURE" \
 "    heapsort_u64(slots, k);" \
 "    heapsort_u64(slots, 0u);"
 
+echo
+echo "-- qasm parser"
+mutate "broadcast drops its last instance" "$PARSER" \
+"    for (unsigned k = 0; k < len; ++k) {
+        unsigned qubits[QASM_MAX_GATE_FORMALS];" \
+"    for (unsigned k = 0; k + 1u < len; ++k) {
+        unsigned qubits[QASM_MAX_GATE_FORMALS];"
+
+mutate "register offset ignored in an operand" "$PARSER" \
+"        out->base = reg->offset + (unsigned)k;
+        out->size = 1u;
+        out->whole = 0;
+        return 1;
+    }
+
+    out->base = reg->offset;
+    out->size = reg->size;
+    out->whole = 1;
+    return 1;
+}
+
+/* The classical half of a measure" \
+"        out->base = (unsigned)k;
+        out->size = 1u;
+        out->whole = 0;
+        return 1;
+    }
+
+    out->base = reg->offset;
+    out->size = reg->size;
+    out->whole = 1;
+    return 1;
+}
+
+/* The classical half of a measure"
+
+mutate "u2 loses its fixed theta of pi/2" "$PARSER" \
+"        in.params[0] = QS_PI / QS_C(2.0);" \
+"        in.params[0] = QS_PI;"
+
+mutate "duplicate-operand check disabled" "$PARSER" \
+"                if (qubits[i] == qubits[j]) {" \
+"                if (qubits[i] == qubits[j] && i == j) {"
+
+mutate "gate bodies never validated" "$PARSER" \
+"        if (!validate_decl(p, &d)) {
+            return 0;
+        }" \
+"        if (!validate_decl(p, &d) && 0) {
+            return 0;
+        }"
+
+mutate "unary minus in an expression ignored" "$PARSER" \
+"        *out = -v;
+        return 1;" \
+"        *out = v;
+        return 1;"
+
+echo
+echo "-- qasm interpreter"
+mutate "condition sense inverted" "$RUNNER" \
+"            if (creg_value(p, clbits, in->cond_creg) != in->cond_value) {" \
+"            if (creg_value(p, clbits, in->cond_creg) == in->cond_value) {"
+
+mutate "creg bits assembled most significant first" "$RUNNER" \
+"            v |= UINT64_C(1) << b;" \
+"            v |= UINT64_C(1) << (reg->size - 1u - b);"
+
+mutate "controlled rotation applied to the control" "$RUNNER" \
+"    case QASM_OP_CRZ:   qsim_crz(s, q0, q1, in->params[0]); return;" \
+"    case QASM_OP_CRZ:   qsim_crz(s, q1, q0, in->params[0]); return;"
+
+mutate "cswap conjugation uses the wrong pair" "$RUNNER" \
+"    case QASM_OP_CSWAP:
+        qsim_cx(s, q2, q1);" \
+"    case QASM_OP_CSWAP:
+        qsim_cx(s, q1, q2);"
+
+mutate "reset measures but does not clear" "$RUNNER" \
+"        if (qsim_measure(s, q0) != 0) {
+            qsim_x(s, q0);
+        }" \
+"        if (qsim_measure(s, q0) != 0 && 0) {
+            qsim_x(s, q0);
+        }"
+
+echo
 # Known survivors, kept in the list so they are re-checked rather than forgotten.
 # See the "Known uncovered paths" section of CLAUDE.md for why each one survives.
 mutate "KNOWN: cumulative comparison off by one" "$MEASURE" \

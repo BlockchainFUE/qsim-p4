@@ -9,19 +9,46 @@ RISC-V HP cores, plus an honest account of where single precision stops being go
 
 ## Status
 
-**Phase 1 complete**: the state-vector core works and is verified on the host. Dense
-registers, the full gate set (H, X, Y, Z, S, S-dagger, T, T-dagger, Rx, Ry, Rz, P, U, CX, CZ,
-CRz, CP, SWAP, CCX, multi-controlled X), projective measurement with collapse, and sampling
-that needs no memory beyond the shot array.
+**Phase 2 complete**: the state-vector core and the OpenQASM 2.0 parser both work and are
+verified on the host.
 
-25 test executables pass in both the single- and double-precision configurations, clean under
-AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 17 of 20
+- **Core.** Dense registers, the full gate set (H, X, Y, Z, S, S-dagger, T, T-dagger, Rx, Ry,
+  Rz, P, U, CX, CZ, CRz, CP, SWAP, CCX, multi-controlled X), projective measurement with
+  collapse, and sampling that needs no memory beyond the shot array.
+- **Parser.** The qelib1 gate set, parameter expressions, whole-register broadcast,
+  user-defined `gate` declarations, mid-circuit measurement, `reset`, and gates conditioned on
+  a classical register. A circuit is parsed once into a flat instruction list and can then be
+  run any number of times.
+
+37 test executables pass in both the single- and double-precision configurations, clean under
+AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 28 of 31
 injected defects; the three survivors are documented in [CLAUDE.md](CLAUDE.md).
 
 Measured accuracy: worst deviation from an independent dense reference is 1.19e-07 in single
-precision, and the norm drifts 1.97e-06 over 1000 random gates.
+precision, the norm drifts 1.97e-06 over 1000 random gates, and every built-in gate agrees
+with its qelib1.inc definition to 8.94e-08.
 
-Next: the OpenQASM 2.0 parser. Nothing has been built for or run on hardware yet.
+Next: the ESP-IDF port. Nothing has been built for or run on hardware yet.
+
+## Running a circuit
+
+```c
+#include "qasm.h"
+
+qasm_error err;
+qasm_program *prog = qasm_parse(text, len, &err);
+if (prog == NULL) {
+    printf("%d:%d: %s\n", err.line, err.column, err.message);  /* never aborts */
+    return;
+}
+
+qsim_state *s = qsim_alloc(qasm_n_qubits(prog), QSIM_MEM_AUTO);
+uint8_t clbits[64];
+qasm_run(prog, s, clbits, sizeof clbits);   /* clbits hold the measured values */
+```
+
+Example circuits live in [circuits/](circuits); `circuits/teleport.qasm` is the one that
+exercises measurement and conditionals.
 
 ## Quick start
 
@@ -42,7 +69,7 @@ reaches the target.
 
 ```
 components/qsim_core/      portable C11: state vector, gate kernels, measurement, RNG
-components/qasm_parser/    OpenQASM 2.0 subset parser (phase 2)
+components/qasm_parser/    OpenQASM 2.0 subset parser and interpreter
 components/qsim_platform/  memory placement, timing, core count - the only porting seam
 main/                      ESP-IDF console application (phase 3)
 host/                      native CMake build, tests and benchmarks

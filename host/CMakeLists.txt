@@ -29,6 +29,7 @@ option(QSIM_SANITIZE "Build with ASan and UBSan" OFF)
 set(QSIM_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 set(QSIM_CORE_DIR "${QSIM_ROOT}/components/qsim_core")
 set(QSIM_PLATFORM_DIR "${QSIM_ROOT}/components/qsim_platform")
+set(QASM_DIR "${QSIM_ROOT}/components/qasm_parser")
 
 # ---------------------------------------------------------------------------
 # Warning sets
@@ -98,6 +99,30 @@ qsim_define_core(qsim_core)
 qsim_define_core(qsim_core_f64 QSIM_REAL_DOUBLE)
 
 # ---------------------------------------------------------------------------
+# qasm_parser, once per core configuration
+# ---------------------------------------------------------------------------
+#
+# The parser evaluates parameter expressions into qs_real, so it has to be built
+# against the same width as the core it will drive; it is held to the same
+# warning set as the kernel for the same reason.
+
+set(QASM_SOURCES
+    "${QASM_DIR}/qasm_lexer.c"
+    "${QASM_DIR}/qasm_parser.c"
+    "${QASM_DIR}/qasm_run.c")
+
+function(qsim_define_qasm target core)
+    add_library(${target} STATIC ${QASM_SOURCES})
+    target_include_directories(${target} PUBLIC "${QASM_DIR}/include")
+    target_include_directories(${target} PRIVATE "${QASM_DIR}")
+    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS})
+    target_link_libraries(${target} PUBLIC ${core})
+endfunction()
+
+qsim_define_qasm(qasm_parser qsim_core)
+qsim_define_qasm(qasm_parser_f64 qsim_core_f64)
+
+# ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
@@ -107,7 +132,7 @@ enable_testing()
 # precisely. Suites linked against qsim_core_f64 get an _f64 suffix.
 function(qsim_add_test name lib)
     set(exe "${name}")
-    if(NOT "${lib}" STREQUAL "qsim_core")
+    if(NOT "${lib}" STREQUAL "qsim_core" AND NOT "${lib}" STREQUAL "qasm_parser")
         set(exe "${name}_f64")
     endif()
     add_executable(${exe} "tests/${name}.c")
@@ -139,6 +164,35 @@ foreach(suite IN LISTS QSIM_SUITES)
     qsim_add_test(${suite} qsim_core_f64)
 endforeach()
 
+# Parser suites. Same rule: both precisions, because a parameter expression is
+# evaluated in qs_real and the qelib1 cross-check compares two circuits whose
+# rounding differs.
+set(QASM_SUITES
+    test_qasm_lexer
+    test_qasm_parse
+    test_qasm_errors
+    test_qasm_qelib1
+    test_qasm_run
+    test_qasm_circuits)
+
+foreach(suite IN LISTS QASM_SUITES)
+    qsim_add_test(${suite} qasm_parser)
+    qsim_add_test(${suite} qasm_parser_f64)
+endforeach()
+
+# The lexer suite is the one test that reaches past the public API: tokens are
+# an implementation detail of the parser, but positions in error messages are
+# not, and this is where they are decided.
+target_include_directories(test_qasm_lexer PRIVATE "${QASM_DIR}")
+target_include_directories(test_qasm_lexer_f64 PRIVATE "${QASM_DIR}")
+
+# The example circuits are parsed and run from where they live, so a broken
+# example fails the suite instead of rotting in the repository.
+target_compile_definitions(test_qasm_circuits
+                           PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
+target_compile_definitions(test_qasm_circuits_f64
+                           PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
+
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.
 find_program(QSIM_BASH bash REQUIRED)
@@ -146,7 +200,7 @@ set(QSIM_LINT "${QSIM_ROOT}/tools/lint_no_double.sh")
 
 add_test(NAME lint_no_double
          COMMAND "${QSIM_BASH}" "${QSIM_LINT}"
-                 "${QSIM_CORE_DIR}" "${QSIM_PLATFORM_DIR}")
+                 "${QSIM_CORE_DIR}" "${QSIM_PLATFORM_DIR}" "${QASM_DIR}")
 
 # A lint only ever run against clean code cannot be told apart from a lint that
 # does nothing, so both paths are exercised against fixtures.

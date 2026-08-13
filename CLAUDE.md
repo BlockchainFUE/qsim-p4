@@ -41,11 +41,12 @@ build but has not been exercised yet.
 tools/mutation_test.sh          # about 20 s, works on a copy under $TMPDIR
 ```
 
-Injects one deliberate defect into the kernel at a time and reports which suites notice. A
-green suite is not evidence on its own; this is. Run it after any change to the shape of the
-kernel, and in particular after every phase 4 optimisation, where the risk is a fast path
-that is wrong in a way the reference kernel is not. Three survivors are expected and
-documented below; more than three means the test suite regressed.
+Injects one deliberate defect at a time - into the gate kernel, the measurement code, the
+parser or the interpreter - and reports which suites notice. A green suite is not evidence on
+its own; this is. Run it after any change to the shape of the kernel, and in particular after
+every phase 4 optimisation, where the risk is a fast path that is wrong in a way the
+reference kernel is not. Three survivors are expected and documented below; more than three
+means the test suite regressed.
 
 ### Target
 
@@ -128,6 +129,39 @@ The single-qubit kernel is written as an explicit radix-2 FFT butterfly (outer l
 blocks of `2^(k+1)`, inner loop over the offset within a block). The correspondence and the
 two properties phase 4 depends on are spelled out at the top of `qsim_gates.c`.
 
+## OpenQASM subset
+
+The supported grammar and the fixed limits are documented in
+`components/qasm_parser/include/qasm.h`. The decisions worth keeping in front of you:
+
+- **Text in, flat instruction list out.** `qasm_parse` resolves everything - register names
+  become absolute qubit indices, parameter expressions become `qs_real`, whole-register
+  broadcasts become one instruction per qubit, user-defined gates are expanded at each call
+  site - so `qasm_run` is a switch over opcodes with no lookups and no allocation.
+- **Parsed twice, allocated once.** Pass 1 counts the instructions, pass 2 fills an array
+  sized exactly to that count. The alternative, a doubling buffer, repeatedly reallocates and
+  copies the largest object the parser owns, on a target whose scarce resource is a
+  contiguous block.
+- **Built-ins map to kernel entry points, not to a lowering through U and CX.** The spec
+  defines `x` as `u3(pi,0,pi)`; taking that literally makes X compute `cos(pi/2) = -4.4e-08`
+  and loses the exactness of the permutation gates, which phase 1 verifies and phase 4
+  depends on.
+- **`rz` maps to the phase gate**, because qelib1 defines `rz(phi)` as `u1(phi)`. That
+  differs from the symmetric Rz by a global phase, and Qiskit's own loader maps `rz` to its
+  RZGate instead, so a phase 5 amplitude comparison against Qiskit has to account for it or
+  flip that one row of the built-in table in `qasm_parser.c`.
+- **`ch` is exactly controlled-H.** qelib1's own eleven-gate body for it is `exp(i*pi/4)`
+  times controlled-H; Qiskit's CHGate is the exact one, and that is the semantics implemented
+  here. `test_qasm_qelib1.c` says so at the line.
+- **`barrier` is parsed, its operands validated, and then discarded.** It constrains a
+  compiler, and there is nothing here for it to constrain.
+- **A user `gate` declaration shadows a built-in of the same name.** The file spelled out
+  what it means. Bodies are parsed once at their declaration with dummy arguments, so a gate
+  that is declared and never called is still checked.
+- **Errors never abort.** Unlike the kernel, this is a public-facing surface; `assert()` is
+  reserved for calling the API wrongly, and every malformed program returns NULL with a line,
+  a column and a message.
+
 ## How the kernel is verified
 
 Four layers, deliberately different in kind, because they fail differently:
@@ -154,9 +188,32 @@ Four layers, deliberately different in kind, because they fail differently:
 Tolerances are stated with a reason and the observed value is printed by the suite, so the
 real margin stays on the record instead of being re-guessed whenever a test is touched.
 
+## How the parser is verified
+
+The parser is the only component that consumes something a person wrote, so its contract is
+different from the kernel's: no input may abort it, and every rejection must carry a line, a
+column and a message that names the actual mistake. Four suites, again different in kind:
+
+1. **The instruction list read as data** (`test_qasm_parse.c`). Register offsets, broadcast
+   expansion, folded parameter expressions, gate expansion, conditions. No circuit is run:
+   a state-vector check would pass just as happily with two operands transposed in a
+   symmetric circuit.
+2. **Every built-in against its qelib1.inc definition** (`test_qasm_qelib1.c`). Each gate is
+   applied twice to a scrambled state, once through the kernel entry point the parser maps it
+   to and once through a `gate ref ... { }` whose body is the qelib1 text, which expands into
+   U and CX. The two paths share nothing. Measured agreement: **8.94e-08** worst case in
+   single precision, 3.33e-16 in double, against a 1e-6 tolerance.
+3. **Rejection cases** (`test_qasm_errors.c`). Around sixty malformed programs, each pinned
+   to a message fragment and a line number. Under `-DQSIM_SANITIZE=ON` this is also the leak
+   test for the error paths, which allocate before failing.
+4. **End to end** (`test_qasm_run.c`, `test_qasm_circuits.c`). Bell and GHZ, a circuit using
+   every opcode compared against the same gates called directly, an exact permutation truth
+   table for cswap, and the example circuits in `circuits/` parsed and run from disk so a
+   broken example fails a suite instead of rotting.
+
 ### Known uncovered paths
 
-`tools/mutation_test.sh` kills 17 of 20 mutants. The three survivors are known, and each is a
+`tools/mutation_test.sh` kills 28 of 31 mutants. The three survivors are known, and each is a
 deliberate decision rather than an oversight:
 
 | Survivor | Why it survives | Plan |
@@ -180,6 +237,13 @@ deliberate decision rather than an oversight:
 - **Amplitudes are two `qs_real` arrays, not `complex float`.** `<complex.h>` arithmetic makes
   GCC emit calls to `__mulsc3`/`__divsc3` for complex multiplication, which is exactly the
   kind of hidden library call this project cannot afford.
+- **`QS_POW` and `QS_STRTOR` added to `qsim_real.h`.** The parser evaluates `^` and reads
+  decimal literals, and both have to follow the active width: `strtof` in the float build,
+  `strtod` in the double one. Putting them beside the other width switches keeps the rule
+  "never call libm or stdlib's float functions directly" intact for the parser too.
+- **`components/qasm_parser` is held to the kernel's warning set and to the no-double lint**,
+  although it is not hot code. It computes in `qs_real` and is compiled twice for the same
+  reason the kernel is, so the same guard rails apply; the cost is nil.
 - **`qsim_rz` is the symmetric convention**, `diag(exp(-i*t/2), exp(+i*t/2))`, matching the
   textbook definition and Qiskit's `RZGate`. `qelib1.inc` instead defines `rz` as `u1`, which
   is `qsim_p` here; the two differ by a global phase. Both exist as separate functions so the
@@ -193,7 +257,7 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | not started |
+| 2 | OpenQASM 2.0 subset parser | **done**, 37 tests green, 28/31 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | not started |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | not started |
 | 5 | numerical verification against Qiskit, error study, benchmarks | not started |

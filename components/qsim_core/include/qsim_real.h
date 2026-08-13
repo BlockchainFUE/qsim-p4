@@ -26,6 +26,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdlib.h> /* QS_STRTOR */
 
 #if defined(QSIM_REAL_DOUBLE)
 
@@ -39,6 +40,11 @@ typedef double qs_real; /* qsim-lint: allow-double */
 #define QS_LOG(x)      log(x)       /* qsim-lint: allow-double */
 #define QS_FABS(x)     fabs(x)      /* qsim-lint: allow-double */
 #define QS_ATAN2(y, x) atan2(y, x)  /* qsim-lint: allow-double */
+#define QS_POW(x, y)   pow(x, y)    /* qsim-lint: allow-double */
+
+/* Reads a decimal literal of the active width. The QASM parser needs it; the
+ * kernel itself never parses text. */
+#define QS_STRTOR(s, end) strtod((s), (end)) /* qsim-lint: allow-double */
 
 #define QS_EPS       DBL_EPSILON /* qsim-lint: allow-double */
 #define QS_REAL_NAME "double"    /* qsim-lint: allow-double */
@@ -55,6 +61,9 @@ typedef float qs_real;
 #define QS_LOG(x)      logf(x)
 #define QS_FABS(x)     fabsf(x)
 #define QS_ATAN2(y, x) atan2f(y, x)
+#define QS_POW(x, y)   powf(x, y)
+
+#define QS_STRTOR(s, end) strtof((s), (end))
 
 #define QS_EPS       FLT_EPSILON
 #define QS_REAL_NAME "float"
