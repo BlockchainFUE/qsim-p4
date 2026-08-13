@@ -9,10 +9,19 @@ RISC-V HP cores, plus an honest account of where single precision stops being go
 
 ## Status
 
-**Phase 0 complete**: host build, test harness and the single-precision guard rails. The gate
-kernel itself is declared but not implemented; see the phase table in [CLAUDE.md](CLAUDE.md).
+**Phase 1 complete**: the state-vector core works and is verified on the host. Dense
+registers, the full gate set (H, X, Y, Z, S, S-dagger, T, T-dagger, Rx, Ry, Rz, P, U, CX, CZ,
+CRz, CP, SWAP, CCX, multi-controlled X), projective measurement with collapse, and sampling
+that needs no memory beyond the shot array.
 
-Nothing has been built for or run on hardware yet.
+25 test executables pass in both the single- and double-precision configurations, clean under
+AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 17 of 20
+injected defects; the three survivors are documented in [CLAUDE.md](CLAUDE.md).
+
+Measured accuracy: worst deviation from an independent dense reference is 1.19e-07 in single
+precision, and the norm drifts 1.97e-06 over 1000 random gates.
+
+Next: the OpenQASM 2.0 parser. Nothing has been built for or run on hardware yet.
 
 ## Quick start
 

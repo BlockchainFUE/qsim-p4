@@ -138,13 +138,35 @@ void qsim_t(qsim_state *s, unsigned q);
 void qsim_tdg(qsim_state *s, unsigned q);
 void qsim_rx(qsim_state *s, unsigned q, qs_real theta);
 void qsim_ry(qsim_state *s, unsigned q, qs_real theta);
+
+/*
+ * Rz(theta) = diag(exp(-i*theta/2), exp(+i*theta/2)).
+ *
+ * The textbook convention, and the one Qiskit's RZGate uses. Note that
+ * qelib1.inc defines `rz(phi) a { u1(phi) a; }`, and u1 is qsim_p below:
+ * the two differ by a global phase exp(-i*theta/2). That is invisible in every
+ * probability and every observable, and perfectly visible when phase 5 compares
+ * amplitudes element by element against a Qiskit state-vector dump, so the two
+ * are kept as separate functions rather than being conflated.
+ */
 void qsim_rz(qsim_state *s, unsigned q, qs_real theta);
+
+/* Phase gate, diag(1, exp(i*lambda)). qelib1's u1, Qiskit's p. */
+void qsim_p(qsim_state *s, unsigned q, qs_real lambda);
+
+/*
+ * U(theta, phi, lambda) as defined by the OpenQASM 2.0 specification:
+ *
+ *     [ cos(theta/2)                -exp(i*lambda)*sin(theta/2)      ]
+ *     [ exp(i*phi)*sin(theta/2)      exp(i*(phi+lambda))*cos(theta/2) ]
+ */
 void qsim_u(qsim_state *s, unsigned q, qs_real theta, qs_real phi, qs_real lambda);
 
 /* Derived two- and three-qubit gates. */
 void qsim_cx(qsim_state *s, unsigned control, unsigned target);
 void qsim_cz(qsim_state *s, unsigned control, unsigned target);
 void qsim_crz(qsim_state *s, unsigned control, unsigned target, qs_real theta);
+void qsim_cp(qsim_state *s, unsigned control, unsigned target, qs_real lambda);
 void qsim_swap(qsim_state *s, unsigned a, unsigned b);
 void qsim_ccx(qsim_state *s, unsigned c0, unsigned c1, unsigned target);
 
@@ -157,7 +179,8 @@ void qsim_ccx(qsim_state *s, unsigned c0, unsigned c1, unsigned target);
 int qsim_measure(qsim_state *s, unsigned qubit);
 
 /*
- * Samples `shots` outcomes without collapsing, accumulating into counts[2^n].
+ * Samples `shots` outcomes without collapsing, overwriting counts[2^n] with the
+ * histogram (previous contents are discarded, not accumulated).
  *
  * Only usable for small registers: counts[] is 4 * 2^n bytes, which at 20
  * qubits is 4 MB and at 22 qubits is 16 MB, i.e. as large as the state vector

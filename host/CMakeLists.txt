@@ -117,15 +117,27 @@ function(qsim_add_test name lib)
     add_test(NAME ${exe} COMMAND ${exe})
 endfunction()
 
-qsim_add_test(test_sanity qsim_core)
-qsim_add_test(test_platform qsim_core)
+# Every suite runs in both configurations. Tolerances are stated for the
+# single-precision case, which is the weaker one, so the double build passes the
+# same assertions - and stays exercised between now and phase 5, when the
+# double-precision reference is first needed for the error study.
+set(QSIM_SUITES
+    test_sanity
+    test_platform
+    test_real
+    test_rng
+    test_state
+    test_gates_vs_dense
+    test_gates_basic
+    test_gates_ctrl
+    test_rotations
+    test_measure
+    test_random)
 
-# Run in both configurations: this is what keeps the double-precision reference
-# build working between now and phase 5, when it is first needed.
-qsim_add_test(test_real qsim_core)
-qsim_add_test(test_real qsim_core_f64)
-qsim_add_test(test_rng qsim_core)
-qsim_add_test(test_rng qsim_core_f64)
+foreach(suite IN LISTS QSIM_SUITES)
+    qsim_add_test(${suite} qsim_core)
+    qsim_add_test(${suite} qsim_core_f64)
+endforeach()
 
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.

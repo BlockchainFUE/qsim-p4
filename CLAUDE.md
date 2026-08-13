@@ -35,6 +35,18 @@ Run one suite: `ctest --test-dir build -R test_rng --output-on-failure`.
 Verified on macOS/arm64 (Apple clang 21). Linux/x86-64 is a supported target of the same
 build but has not been exercised yet.
 
+### Mutation testing
+
+```sh
+tools/mutation_test.sh          # about 20 s, works on a copy under $TMPDIR
+```
+
+Injects one deliberate defect into the kernel at a time and reports which suites notice. A
+green suite is not evidence on its own; this is. Run it after any change to the shape of the
+kernel, and in particular after every phase 4 optimisation, where the risk is a fast path
+that is wrong in a way the reference kernel is not. Three survivors are expected and
+documented below; more than three means the test suite regressed.
+
 ### Target
 
 Not yet implemented; phase 3. Will be `idf.py -B build-p4 set-target esp32p4 build flash monitor`
@@ -116,6 +128,43 @@ The single-qubit kernel is written as an explicit radix-2 FFT butterfly (outer l
 blocks of `2^(k+1)`, inner loop over the offset within a block). The correspondence and the
 two properties phase 4 depends on are spelled out at the top of `qsim_gates.c`.
 
+## How the kernel is verified
+
+Four layers, deliberately different in kind, because they fail differently:
+
+1. **An independent dense reference** (`test_gates_vs_dense.c`). For n <= 4 the full
+   2^n x 2^n unitary is built from its element-by-element definition and applied with a naive
+   matvec. It shares no index arithmetic with the kernel and restates the 2x2 matrices from
+   the gate definitions, so a mirrored bit order or a wrong constant cannot cancel out.
+   Measured agreement: **1.19e-07** worst case in single precision, 5.27e-16 in double.
+2. **Exact permutation truth tables** (`test_gates_ctrl.c`). CX, CZ, SWAP, CCX and MCX are
+   permutations and sign flips, and stay exact through the generic kernel because every
+   product is by 0, 1 or -1. So they are asserted bit-for-bit, tolerance zero, over every
+   basis state and every ordered qubit pair - including control > target, which takes the
+   other branch of the two-qubit nest.
+3. **Closed-form values** (`test_gates_basic.c`, `test_rotations.c`). Bell and GHZ states,
+   analytic rotation phases, and the composition identities T^2 = S, S^2 = Z, T^4 = Z. These
+   check the physics rather than self-consistency, including global phases that
+   probabilities cannot see.
+4. **Long random circuits** (`test_random.c`). Norm after 1000 random gates and
+   reversibility of a random circuit against its own inverse. Measured drift:
+   **1.97e-06** norm, **5.01e-06** return-to-zero, against a 1e-4 tolerance; 7.8e-15 and
+   1.6e-14 in double. That norm figure is the first datum of the phase 5 error study.
+
+Tolerances are stated with a reason and the observed value is printed by the suite, so the
+real margin stays on the record instead of being re-guessed whenever a test is touched.
+
+### Known uncovered paths
+
+`tools/mutation_test.sh` kills 17 of 20 mutants. The three survivors are known, and each is a
+deliberate decision rather than an oversight:
+
+| Survivor | Why it survives | Plan |
+|---|---|---|
+| `<` becomes `<=` in the sampling sweep | only differs when a draw lands exactly on a cumulative boundary, a set of measure 2^-24 | none: no test can distinguish them, and the correct convention is documented at the line |
+| strays assigned to `dim-1` instead of the last supported index | the fallback after the sweep is unreachable with a normalised register | kept as defence in depth, documented as untested at the line |
+| Kahan compensation removed from the sampling sweep | drift is ~1e-5 at host-testable register sizes; detecting it statistically would need ~1e10 samples | phase 5: run one seed through the float and double builds at 16 to 20 qubits and compare outcome multisets |
+
 ## Approved deviations from the original brief
 
 - **`qs_real` instead of a literal `float`.** The phase 5 error study needs a double-precision
@@ -131,13 +180,19 @@ two properties phase 4 depends on are spelled out at the top of `qsim_gates.c`.
 - **Amplitudes are two `qs_real` arrays, not `complex float`.** `<complex.h>` arithmetic makes
   GCC emit calls to `__mulsc3`/`__divsc3` for complex multiplication, which is exactly the
   kind of hidden library call this project cannot afford.
+- **`qsim_rz` is the symmetric convention**, `diag(exp(-i*t/2), exp(+i*t/2))`, matching the
+  textbook definition and Qiskit's `RZGate`. `qelib1.inc` instead defines `rz` as `u1`, which
+  is `qsim_p` here; the two differ by a global phase. Both exist as separate functions so the
+  phase 2 parser can map each qelib1 gate by its textual definition without ambiguity, and so
+  the phase 5 comparison against Qiskit is exact including phase. `qsim_p` and `qsim_cp` were
+  added to the API for this reason.
 
 ## Phase status
 
 | Phase | Content | State |
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
-| 1 | state vector core, gate kernels, measurement | not started |
+| 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
 | 2 | OpenQASM 2.0 subset parser | not started |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | not started |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | not started |

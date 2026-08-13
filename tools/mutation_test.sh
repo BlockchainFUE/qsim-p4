@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+#
+# mutation_test.sh - does the test suite actually catch anything?
+#
+# A green suite proves nothing on its own. This injects deliberate defects into
+# the kernel, one at a time, and reports which suites notice. A mutant that
+# survives is either a gap in the tests or a semantically equivalent change; both
+# are worth knowing about, and the distinction has to be argued case by case.
+#
+# Not a ctest test: it rebuilds the whole tree once per mutation, which is far too
+# slow for the normal loop. Run it when the kernel changes shape - in particular
+# after every phase 4 optimisation, where the risk is a fast path that is subtly
+# wrong in a way the reference kernel is not.
+#
+# It never touches the working tree. Everything happens in a copy under
+# ${TMPDIR:-/tmp}, and each mutated file is restored from a pristine snapshot.
+#
+# Usage: tools/mutation_test.sh [work-directory]
+# Exit status: 0 if every mutant was killed or is listed as a known survivor.
+
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=${1:-${TMPDIR:-/tmp}/qsim-mutation.$$}
+MUT=$WORK/mut
+PRISTINE=$WORK/pristine
+
+GATES=components/qsim_core/qsim_gates.c
+MEASURE=components/qsim_core/qsim_measure.c
+
+killed=0
+survived=0
+broken=0
+
+setup() {
+    rm -rf "$WORK"
+    mkdir -p "$MUT"
+    (cd "$ROOT" && tar --exclude=build --exclude='build-*' --exclude=.git -cf - .) \
+        | (cd "$MUT" && tar xf -)
+    cp -R "$MUT" "$PRISTINE"
+
+    cmake -S "$MUT/host" -B "$MUT/build" -G Ninja >/dev/null 2>&1 \
+        || { echo "$0: configure failed" >&2; exit 2; }
+    cmake --build "$MUT/build" >/dev/null 2>&1 \
+        || { echo "$0: baseline build failed" >&2; exit 2; }
+    if ! ctest --test-dir "$MUT/build" >/dev/null 2>&1; then
+        echo "$0: baseline suite is already failing, fix that first" >&2
+        exit 2
+    fi
+}
+
+# mutate <description> <file> <old-text> <new-text>
+#
+# The replacement must still compile: a mutant that leaves a variable unused is
+# rejected by -Werror and tells us nothing, so such edits are written to keep the
+# variable referenced (for example `cbit & 0u` instead of deleting cbit).
+mutate() {
+    local desc="$1" file="$2" old="$3" new="$4"
+
+    python3 - "$MUT/$file" "$old" "$new" <<'PY'
+import sys, pathlib
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+if sys.argv[2] not in text:
+    sys.exit(3)
+path.write_text(text.replace(sys.argv[2], sys.argv[3], 1))
+PY
+    local rc=$?
+    if [ "$rc" -eq 3 ]; then
+        printf '%-46s  PATTERN NOT FOUND (mutation is stale)\n' "$desc"
+        broken=$((broken + 1))
+        return
+    fi
+
+    if ! cmake --build "$MUT/build" >/dev/null 2>"$WORK/build.err"; then
+        printf '%-46s  BUILD FAILED: %s\n' "$desc" \
+            "$(grep -m1 -i error "$WORK/build.err" | cut -c1-60)"
+        broken=$((broken + 1))
+        cp "$PRISTINE/$file" "$MUT/$file"
+        return
+    fi
+
+    local out failures names
+    out=$(ctest --test-dir "$MUT/build" 2>&1)
+    failures=$(printf '%s' "$out" | grep -cE '\*\*\*(Failed|Exception)')
+    names=$(printf '%s' "$out" | grep -E '\*\*\*(Failed|Exception)' \
+            | sed -E 's/.*Test +#[0-9]+: ([^ ]+).*/\1/' | grep -v '_f64' \
+            | tr '\n' ' ')
+
+    if [ "$failures" -eq 0 ]; then
+        printf '%-46s  SURVIVED\n' "$desc"
+        survived=$((survived + 1))
+    else
+        printf '%-46s  killed by %2d: %s\n' "$desc" "$failures" "$names"
+        killed=$((killed + 1))
+    fi
+
+    cp "$PRISTINE/$file" "$MUT/$file"
+}
+
+setup
+echo "mutation testing in $WORK"
+echo
+
+echo "-- single-qubit butterfly"
+mutate "hi row uses matrix row 0" "$GATES" \
+"re[hi] = c_re * x_re - c_im * x_im" \
+"re[hi] = a_re * x_re - a_im * x_im"
+
+mutate "matrix transposed (b and c swapped)" "$GATES" \
+"const qs_real b_re = m[QSIM_M01_RE], b_im = m[QSIM_M01_IM];
+    const qs_real c_re = m[QSIM_M10_RE], c_im = m[QSIM_M10_IM];" \
+"const qs_real b_re = m[QSIM_M10_RE], b_im = m[QSIM_M10_IM];
+    const qs_real c_re = m[QSIM_M01_RE], c_im = m[QSIM_M01_IM];"
+
+mutate "qubit order mirrored (n-1-target)" "$GATES" \
+"const uint64_t stride = UINT64_C(1) << target;
+    const uint64_t span = stride << 1;
+
+    /* Local restrict" \
+"const uint64_t stride = UINT64_C(1) << (s->n_qubits - 1u - target);
+    const uint64_t span = stride << 1;
+
+    /* Local restrict"
+
+mutate "complex product sign flipped" "$GATES" \
+"re[lo] = a_re * x_re - a_im * x_im" \
+"re[lo] = a_re * x_re + a_im * x_im"
+
+echo
+echo "-- two-qubit nest"
+mutate "acts on the control=0 half" "$GATES" \
+"const uint64_t p = row + k + cbit; /* control 1, target 0 */" \
+"const uint64_t p = row + k + (cbit & 0u); /* control 1, target 0 */"
+
+mutate "nest built from the wrong qubit pair" "$GATES" \
+"const ctrl_nest n = nest_for(control, target);" \
+"const ctrl_nest n = nest_for(control, control);"
+
+mutate "swap exchanges the wrong index pair" "$GATES" \
+"const uint64_t p = row + k + abit;
+                const uint64_t q = row + k + bbit;" \
+"const uint64_t p = row + k;
+                const uint64_t q = row + k + abit + bbit;"
+
+mutate "mcx control mask test inverted" "$GATES" \
+"if ((lo & mask) != mask) {" \
+"if ((lo & mask) == mask && mask != 0u) {"
+
+echo
+echo "-- gate matrices"
+mutate "rz phase sign" "$GATES" \
+"m[QSIM_M00_RE] = c;         m[QSIM_M00_IM] = -sn;" \
+"m[QSIM_M00_RE] = c;         m[QSIM_M00_IM] = sn;"
+
+mutate "u: phi and lambda swapped" "$GATES" \
+"m[QSIM_M01_RE] = -sn * QS_COS(lambda);
+    m[QSIM_M01_IM] = -sn * QS_SIN(lambda);" \
+"m[QSIM_M01_RE] = -sn * QS_COS(phi);
+    m[QSIM_M01_IM] = -sn * QS_SIN(phi);"
+
+mutate "t gate phase conjugated" "$GATES" \
+"QS_C(0.0), QS_C(0.0), QS_SQRT1_2, QS_SQRT1_2
+};" \
+"QS_C(0.0), QS_C(0.0), QS_SQRT1_2, -QS_SQRT1_2
+};"
+
+echo
+echo "-- measurement"
+mutate "no renormalisation after collapse" "$MEASURE" \
+"const qs_real scale = QS_C(1.0) / QS_SQRT(p);" \
+"const qs_real scale = QS_C(1.0);"
+
+mutate "collapse keeps the wrong half" "$MEASURE" \
+"const uint64_t keep_off = outcome != 0 ? stride : 0u;
+    const uint64_t drop_off = outcome != 0 ? 0u : stride;" \
+"const uint64_t keep_off = outcome != 0 ? 0u : stride;
+    const uint64_t drop_off = outcome != 0 ? stride : 0u;"
+
+mutate "outcome threshold uses p0" "$MEASURE" \
+"int outcome = qsim_rng_next_unit(&s->rng) < p1 ? 1 : 0;" \
+"int outcome = qsim_rng_next_unit(&s->rng) < p0 ? 1 : 0;"
+
+echo
+echo "-- reductions"
+mutate "pairwise sum drops a term" "$MEASURE" \
+"return sq_sum(re, im, half) + sq_sum(re + half, im + half, n - half);" \
+"return sq_sum(re, im, half) + sq_sum(re + half, im + half, n - half - 1u);"
+
+mutate "marginal runs start at 0, not stride" "$MEASURE" \
+"return sq_sum_runs(s->re, s->im, stride, span, stride, s->dim / span);" \
+"return sq_sum_runs(s->re, s->im, 0u, span, stride, s->dim / span);"
+
+echo
+echo "-- sampling"
+mutate "draws left unsorted" "$MEASURE" \
+"    heapsort_u64(slots, k);" \
+"    heapsort_u64(slots, 0u);"
+
+# Known survivors, kept in the list so they are re-checked rather than forgotten.
+# See the "Known uncovered paths" section of CLAUDE.md for why each one survives.
+mutate "KNOWN: cumulative comparison off by one" "$MEASURE" \
+"while (next < k && bits_to_real(slots[next]) < cum) {" \
+"while (next < k && bits_to_real(slots[next]) <= cum) {"
+
+mutate "KNOWN: strays land on dim-1" "$MEASURE" \
+"        slots[next++] = support;" \
+"        slots[next++] = (support & 0u) + dim - 1u;"
+
+mutate "KNOWN: Kahan compensation dropped" "$MEASURE" \
+"        comp = (t - cum) - y;" \
+"        comp = (t - cum) - y - (t - cum) + y;"
+
+echo
+echo "killed: $killed   survived: $survived   unusable: $broken"
+echo "(3 survivors are expected and documented in CLAUDE.md; more than that is a"
+echo " regression in the test suite, not in the kernel)"
+
+if [ "$survived" -gt 3 ] || [ "$broken" -gt 0 ]; then
+    exit 1
+fi
+exit 0
