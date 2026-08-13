@@ -20,9 +20,15 @@ verified on the host.
   a classical register. A circuit is parsed once into a flat instruction list and can then be
   run any number of times.
 
-37 test executables pass in both the single- and double-precision configurations, clean under
+39 test executables pass in both the single- and double-precision configurations, clean under
 AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 28 of 31
 injected defects; the three survivors are documented in [CLAUDE.md](CLAUDE.md).
+
+The largest thing it runs so far is Shor's algorithm factoring 15
+([circuits/shor15.qasm](circuits/shor15.qasm), 8 qubits): phase estimation over
+`|y> -> |7y mod 15>`, then continued fractions and gcd on the host. Every shot measures one
+of the four exact phases, and half of them yield 15 = 3 x 5 - the other half are the
+algorithm's own failure modes.
 
 Measured accuracy: worst deviation from an independent dense reference is 1.19e-07 in single
 precision, the norm drifts 1.97e-06 over 1000 random gates, and every built-in gate agrees
@@ -47,8 +53,8 @@ uint8_t clbits[64];
 qasm_run(prog, s, clbits, sizeof clbits);   /* clbits hold the measured values */
 ```
 
-Example circuits live in [circuits/](circuits); `circuits/teleport.qasm` is the one that
-exercises measurement and conditionals.
+Example circuits live in [circuits/](circuits): `bell.qasm`, `ghz3.qasm`, `qft3.qasm`,
+`teleport.qasm` for measurement and conditionals, and `shor15.qasm`.
 
 ## Quick start
 

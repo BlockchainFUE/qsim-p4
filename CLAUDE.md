@@ -210,6 +210,13 @@ column and a message that names the actual mistake. Four suites, again different
    every opcode compared against the same gates called directly, an exact permutation truth
    table for cswap, and the example circuits in `circuits/` parsed and run from disk so a
    broken example fails a suite instead of rotting.
+5. **A whole algorithm** (`test_shor.c`, `circuits/shor15.qasm`). Shor factoring 15 with
+   base 7: a user-defined gate expanded fifteen times, Fredkin and CNOT permutations, an
+   inverse QFT of controlled phases, 400 shots with the register reset between them, then
+   continued fractions and gcd. Because 4 divides 16 the phase estimation is exact, so the
+   assertion is that *every* shot measures 0, 4, 8 or 12 - not that most of them do - and
+   that half of them recover 15 = 3 x 5 while the other half are the algorithm's own
+   failure modes and get discarded rather than repaired.
 
 ### Known uncovered paths
 
@@ -257,7 +264,7 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 37 tests green, 28/31 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 39 tests green, 28/31 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | not started |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | not started |
 | 5 | numerical verification against Qiskit, error study, benchmarks | not started |

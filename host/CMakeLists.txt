@@ -173,7 +173,8 @@ set(QASM_SUITES
     test_qasm_errors
     test_qasm_qelib1
     test_qasm_run
-    test_qasm_circuits)
+    test_qasm_circuits
+    test_shor)
 
 foreach(suite IN LISTS QASM_SUITES)
     qsim_add_test(${suite} qasm_parser)
@@ -188,10 +189,10 @@ target_include_directories(test_qasm_lexer_f64 PRIVATE "${QASM_DIR}")
 
 # The example circuits are parsed and run from where they live, so a broken
 # example fails the suite instead of rotting in the repository.
-target_compile_definitions(test_qasm_circuits
-                           PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
-target_compile_definitions(test_qasm_circuits_f64
-                           PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
+foreach(exe test_qasm_circuits test_qasm_circuits_f64 test_shor test_shor_f64)
+    target_compile_definitions(${exe}
+                               PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
+endforeach()
 
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.
