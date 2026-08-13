@@ -1,0 +1,152 @@
+# Native host build: qsim_core and its tests without ESP-IDF.
+#
+# This is the primary development loop. Design constraint 4 says the core must
+# build and pass its tests on Linux and macOS, x86-64 and arm64, so that
+# everything except the platform layer is verified before it ever reaches the
+# ESP32-P4.
+#
+#   cmake -S host -B build -G Ninja
+#   cmake --build build
+#   ctest --test-dir build --output-on-failure
+#
+# Options:
+#   -DQSIM_SANITIZE=ON   AddressSanitizer + UndefinedBehaviorSanitizer
+#   -DCMAKE_BUILD_TYPE=  Debug | RelWithDebInfo (default) | Release
+
+cmake_minimum_required(VERSION 3.20)
+project(qsim_host LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF) # strict C11: the target toolchain gets no GNU extensions either
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+option(QSIM_SANITIZE "Build with ASan and UBSan" OFF)
+
+set(QSIM_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+set(QSIM_CORE_DIR "${QSIM_ROOT}/components/qsim_core")
+set(QSIM_PLATFORM_DIR "${QSIM_ROOT}/components/qsim_platform")
+
+# ---------------------------------------------------------------------------
+# Warning sets
+# ---------------------------------------------------------------------------
+
+# Layer 1 of the no-double defence (CLAUDE.md): -Wdouble-promotion catches
+# implicit float->double widening, -Wfloat-conversion catches the narrowing that
+# an unsuffixed literal or a double-precision libm call produces. Neither sees a
+# hand-written `double`; tools/lint_no_double.sh is layer 2 for that.
+set(QSIM_KERNEL_WARNINGS
+    -Wall
+    -Wextra
+    -Werror
+    -Wdouble-promotion
+    -Wfloat-conversion
+    -Wconversion
+    -Wshadow
+    -Wstrict-prototypes
+    -Wmissing-prototypes
+    -Wpointer-arith
+    -Wvla)
+
+# Tests are held to -Werror but not to the floating-point flags: printf's varargs
+# promote to double by definition, and forcing a cast at every diagnostic print
+# would add noise without protecting anything that ships.
+set(QSIM_TEST_WARNINGS -Wall -Wextra -Werror -Wshadow)
+
+if(QSIM_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
+# ---------------------------------------------------------------------------
+# qsim_core, built twice
+# ---------------------------------------------------------------------------
+
+set(QSIM_CORE_SOURCES
+    "${QSIM_CORE_DIR}/qsim_state.c"
+    "${QSIM_CORE_DIR}/qsim_gates.c"
+    "${QSIM_CORE_DIR}/qsim_measure.c"
+    "${QSIM_CORE_DIR}/qsim_rng.c"
+    "${QSIM_PLATFORM_DIR}/qsim_platform_host.c")
+
+# Extra arguments become PUBLIC compile definitions, so a test linking the
+# library sees the same qs_real the library was built with.
+function(qsim_define_core target)
+    add_library(${target} STATIC ${QSIM_CORE_SOURCES})
+    target_include_directories(${target} PUBLIC
+        "${QSIM_CORE_DIR}/include"
+        "${QSIM_PLATFORM_DIR}/include")
+    target_include_directories(${target} PRIVATE "${QSIM_CORE_DIR}")
+    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS})
+    if(ARGN)
+        target_compile_definitions(${target} PUBLIC ${ARGN})
+    endif()
+    find_library(QSIM_LIBM m)
+    if(QSIM_LIBM)
+        target_link_libraries(${target} PUBLIC ${QSIM_LIBM})
+    endif()
+endfunction()
+
+# Production configuration: single precision, the only one built for the target.
+qsim_define_core(qsim_core)
+
+# Host-only double-precision reference for the phase 5 error study. Same sources,
+# so the two cannot drift apart. Never cross-compiled.
+qsim_define_core(qsim_core_f64 QSIM_REAL_DOUBLE)
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+enable_testing()
+
+# One executable per source file: a failure isolates itself, and ctest -R selects
+# precisely. Suites linked against qsim_core_f64 get an _f64 suffix.
+function(qsim_add_test name lib)
+    set(exe "${name}")
+    if(NOT "${lib}" STREQUAL "qsim_core")
+        set(exe "${name}_f64")
+    endif()
+    add_executable(${exe} "tests/${name}.c")
+    target_link_libraries(${exe} PRIVATE ${lib})
+    target_include_directories(${exe} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/tests")
+    target_compile_options(${exe} PRIVATE ${QSIM_TEST_WARNINGS})
+    add_test(NAME ${exe} COMMAND ${exe})
+endfunction()
+
+qsim_add_test(test_sanity qsim_core)
+qsim_add_test(test_platform qsim_core)
+
+# Run in both configurations: this is what keeps the double-precision reference
+# build working between now and phase 5, when it is first needed.
+qsim_add_test(test_real qsim_core)
+qsim_add_test(test_real qsim_core_f64)
+qsim_add_test(test_rng qsim_core)
+qsim_add_test(test_rng qsim_core_f64)
+
+# Layer 2 of the no-double defence, run as an ordinary test so a violation fails
+# the same command developers already run.
+find_program(QSIM_BASH bash REQUIRED)
+set(QSIM_LINT "${QSIM_ROOT}/tools/lint_no_double.sh")
+
+add_test(NAME lint_no_double
+         COMMAND "${QSIM_BASH}" "${QSIM_LINT}"
+                 "${QSIM_CORE_DIR}" "${QSIM_PLATFORM_DIR}")
+
+# A lint only ever run against clean code cannot be told apart from a lint that
+# does nothing, so both paths are exercised against fixtures.
+add_test(NAME lint_no_double_rejects_violations
+         COMMAND "${QSIM_BASH}" "${QSIM_LINT}" "${QSIM_ROOT}/tools/lint_fixtures/dirty")
+set_tests_properties(lint_no_double_rejects_violations PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME lint_no_double_accepts_clean
+         COMMAND "${QSIM_BASH}" "${QSIM_LINT}" "${QSIM_ROOT}/tools/lint_fixtures/clean")
+
+# ---------------------------------------------------------------------------
+
+message(STATUS "qsim host build: ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}, "
+               "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}, "
+               "type=${CMAKE_BUILD_TYPE}, sanitize=${QSIM_SANITIZE}")

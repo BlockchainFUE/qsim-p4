@@ -1,0 +1,199 @@
+/*
+ * qsim.h - dense state-vector quantum simulator, portable C11 core.
+ *
+ * The full phase 1 API is declared here so its shape can be reviewed before the
+ * hot code is written. Functions not yet implemented abort under assert(); see
+ * CLAUDE.md for the phase status table.
+ *
+ * Representation
+ * --------------
+ * A register of n qubits is a dense vector of 2^n complex amplitudes stored as
+ * two separate qs_real arrays, `re` and `im` (structure of arrays). Interleaved
+ * complex storage would force a shuffle in every vector load once the kernel is
+ * widened to the P4 128-bit SIMD unit; separate arrays keep the loads
+ * contiguous and let the real and imaginary halves be processed by the same
+ * instruction stream.
+ *
+ * Qubit ordering
+ * --------------
+ * Qubit k is bit k of the basis index (little-endian, Qiskit convention):
+ *
+ *     index = sum_k bit_k * 2^k       bit_k = value of qubit k
+ *
+ * So for 3 qubits, index 1 is |001> meaning qubit 0 set, and index 4 is |100>
+ * meaning qubit 2 set. Qiskit *prints* bitstrings most-significant first, i.e.
+ * q[n-1]...q[0], which reads as the mirror image of this. Getting this backwards
+ * is the classic failure when comparing against reference state vectors, so all
+ * cross-checks against Qiskit output must account for the print order.
+ *
+ * 2x2 complex matrices
+ * --------------------
+ * Passed as 8 qs_real, row major, real and imaginary part adjacent per entry:
+ *
+ *     m = { Re(m00), Im(m00), Re(m01), Im(m01),
+ *           Re(m10), Im(m10), Re(m11), Im(m11) }
+ *
+ * Use the QSIM_M_* indices below rather than bare integers.
+ */
+#ifndef QSIM_H
+#define QSIM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "qsim_real.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Hard cap on register size. 2^30 amplitudes would already be 8 GB in single
+ * precision, so this bounds index arithmetic rather than expressing anything
+ * achievable; the real limit is what qsim_platform can allocate.
+ */
+#define QSIM_MAX_QUBITS 30
+
+/* Indices into the 8-element 2x2 complex matrix layout described above. */
+#define QSIM_M00_RE 0
+#define QSIM_M00_IM 1
+#define QSIM_M01_RE 2
+#define QSIM_M01_IM 3
+#define QSIM_M10_RE 4
+#define QSIM_M10_IM 5
+#define QSIM_M11_RE 6
+#define QSIM_M11_IM 7
+
+/*
+ * Where the caller would like the state vector to live. Advisory: the platform
+ * layer falls back to whatever it can actually satisfy. On the host every hint
+ * behaves identically.
+ */
+typedef enum {
+    QSIM_MEM_AUTO = 0, /* platform decides from the size (default) */
+    QSIM_MEM_FAST,     /* prefer low-latency internal memory (P4: L2MEM) */
+    QSIM_MEM_LARGE     /* prefer large external memory (P4: PSRAM) */
+} qsim_mem_hint;
+
+typedef struct qsim_state qsim_state;
+
+/* -- lifecycle ---------------------------------------------------------- */
+
+/*
+ * Allocates a register of n_qubits and resets it to |00...0>. Returns NULL if
+ * n_qubits is out of range or the allocation fails. This is the only function
+ * in the library that allocates; no gate or measurement ever touches the heap.
+ */
+qsim_state *qsim_alloc(unsigned n_qubits, qsim_mem_hint hint);
+
+void qsim_free(qsim_state *s);
+
+/* Back to |00...0>. Does not disturb the RNG stream. */
+void qsim_reset(qsim_state *s);
+
+/* Reseeds the register's generator. Without this, every register starts from a
+ * fixed default seed, so runs are reproducible unless asked otherwise. */
+void qsim_seed(qsim_state *s, uint64_t seed);
+
+/* -- inspection --------------------------------------------------------- */
+
+unsigned qsim_n_qubits(const qsim_state *s);
+
+/* 2^n, the number of amplitudes. */
+uint64_t qsim_dim(const qsim_state *s);
+
+/* Direct read access to the amplitude arrays, for tests and reference dumps. */
+const qs_real *qsim_re(const qsim_state *s);
+const qs_real *qsim_im(const qsim_state *s);
+
+/* -- gates -------------------------------------------------------------- */
+
+/*
+ * Applies an arbitrary 2x2 complex matrix to `target`.
+ *
+ * This is the radix-2 butterfly of a decimation-in-time FFT: amplitudes are
+ * visited in pairs (i, i + 2^target), each pair combined by the same 2x2
+ * matrix, with the outer loop walking blocks of 2^(target+1) and the inner loop
+ * walking the offset within a block. See qsim_gates.c for the correspondence
+ * spelled out.
+ */
+void qsim_apply_1q(qsim_state *s, unsigned target, const qs_real m[8]);
+
+/* Same butterfly, restricted to the half-space where `control` is 1. */
+void qsim_apply_ctrl_1q(qsim_state *s, unsigned control, unsigned target,
+                        const qs_real m[8]);
+
+/* Multi-controlled X. n_ctrl == 0 degenerates to a plain X. */
+void qsim_apply_mcx(qsim_state *s, const unsigned *controls, unsigned n_ctrl,
+                    unsigned target);
+
+/* Derived single-qubit gates. */
+void qsim_h(qsim_state *s, unsigned q);
+void qsim_x(qsim_state *s, unsigned q);
+void qsim_y(qsim_state *s, unsigned q);
+void qsim_z(qsim_state *s, unsigned q);
+void qsim_s(qsim_state *s, unsigned q);
+void qsim_sdg(qsim_state *s, unsigned q);
+void qsim_t(qsim_state *s, unsigned q);
+void qsim_tdg(qsim_state *s, unsigned q);
+void qsim_rx(qsim_state *s, unsigned q, qs_real theta);
+void qsim_ry(qsim_state *s, unsigned q, qs_real theta);
+void qsim_rz(qsim_state *s, unsigned q, qs_real theta);
+void qsim_u(qsim_state *s, unsigned q, qs_real theta, qs_real phi, qs_real lambda);
+
+/* Derived two- and three-qubit gates. */
+void qsim_cx(qsim_state *s, unsigned control, unsigned target);
+void qsim_cz(qsim_state *s, unsigned control, unsigned target);
+void qsim_crz(qsim_state *s, unsigned control, unsigned target, qs_real theta);
+void qsim_swap(qsim_state *s, unsigned a, unsigned b);
+void qsim_ccx(qsim_state *s, unsigned c0, unsigned c1, unsigned target);
+
+/* -- measurement -------------------------------------------------------- */
+
+/*
+ * Projective measurement of one qubit in the computational basis. Collapses the
+ * register and renormalises. Returns 0 or 1.
+ */
+int qsim_measure(qsim_state *s, unsigned qubit);
+
+/*
+ * Samples `shots` outcomes without collapsing, accumulating into counts[2^n].
+ *
+ * Only usable for small registers: counts[] is 4 * 2^n bytes, which at 20
+ * qubits is 4 MB and at 22 qubits is 16 MB, i.e. as large as the state vector
+ * itself. Rejected (no-op) above QSIM_SAMPLE_DENSE_MAX_QUBITS; use
+ * qsim_sample_shots for anything bigger.
+ */
+#define QSIM_SAMPLE_DENSE_MAX_QUBITS 16
+void qsim_sample(qsim_state *s, unsigned shots, uint32_t *counts);
+
+/*
+ * Samples `shots` outcomes without collapsing, writing one basis index per shot
+ * to out[shots]. Memory is O(shots) and independent of the register size, so
+ * this is the form that works at 20+ qubits.
+ *
+ * Not const: sampling consumes the register's RNG stream.
+ */
+void qsim_sample_shots(qsim_state *s, unsigned shots, uint64_t *out);
+
+/* |amplitude|^2 of a single basis state. */
+qs_real qsim_probability(const qsim_state *s, uint64_t basis_index);
+
+/* Marginal probability that `qubit` reads 1. */
+qs_real qsim_qubit_probability(const qsim_state *s, unsigned qubit);
+
+/*
+ * L2 norm, which a correct simulation keeps at 1.
+ *
+ * Reductions over the whole vector use pairwise summation, not a running
+ * scalar accumulator: at 22 qubits a serial float sum over 4.2M terms loses
+ * enough low-order bits that the measurement error would rival the
+ * single-precision error the phase 5 study is trying to quantify.
+ */
+qs_real qsim_norm(const qsim_state *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* QSIM_H */
