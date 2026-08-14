@@ -106,44 +106,44 @@ echo
 
 echo "-- single-qubit butterfly"
 mutate "hi row uses matrix row 0" "$GATES" \
-"re[hi] = c_re * x_re - c_im * x_im" \
-"re[hi] = a_re * x_re - a_im * x_im"
+"re[i + 1u] = c_re * x_re - c_im * x_im" \
+"re[i + 1u] = a_re * x_re - a_im * x_im"
 
 mutate "matrix transposed (b and c swapped)" "$GATES" \
-"const qs_real b_re = m[QSIM_M01_RE], b_im = m[QSIM_M01_IM];
-    const qs_real c_re = m[QSIM_M10_RE], c_im = m[QSIM_M10_IM];" \
-"const qs_real b_re = m[QSIM_M10_RE], b_im = m[QSIM_M10_IM];
-    const qs_real c_re = m[QSIM_M01_RE], c_im = m[QSIM_M01_IM];"
+"    const qs_real z01_re = m[QSIM_M01_RE], z01_im = m[QSIM_M01_IM];
+    const qs_real z10_re = m[QSIM_M10_RE], z10_im = m[QSIM_M10_IM];" \
+"    const qs_real z01_re = m[QSIM_M10_RE], z01_im = m[QSIM_M10_IM];
+    const qs_real z10_re = m[QSIM_M01_RE], z10_im = m[QSIM_M01_IM];"
 
 mutate "qubit order mirrored (n-1-target)" "$GATES" \
-"const uint64_t stride = UINT64_C(1) << target;
-    const uint64_t span = stride << 1;
-
-    /* Local restrict" \
-"const uint64_t stride = UINT64_C(1) << (s->n_qubits - 1u - target);
-    const uint64_t span = stride << 1;
-
-    /* Local restrict"
+"static void general_1q(qsim_state *s, unsigned target, const qs_real *restrict m)
+{
+    const uint64_t dim = s->dim;
+    const uint64_t stride = UINT64_C(1) << target;" \
+"static void general_1q(qsim_state *s, unsigned target, const qs_real *restrict m)
+{
+    const uint64_t dim = s->dim;
+    const uint64_t stride = UINT64_C(1) << (s->n_qubits - 1u - target);"
 
 mutate "complex product sign flipped" "$GATES" \
-"re[lo] = a_re * x_re - a_im * x_im" \
-"re[lo] = a_re * x_re + a_im * x_im"
+"        a_re[i] = a00_re * x_re - a00_im * x_im" \
+"        a_re[i] = a00_re * x_re + a00_im * x_im"
 
 echo
 echo "-- two-qubit nest"
 mutate "acts on the control=0 half" "$GATES" \
-"const uint64_t p = row + k + cbit; /* control 1, target 0 */" \
-"const uint64_t p = row + k + (cbit & 0u); /* control 1, target 0 */"
+"            const uint64_t p = i + j + cbit; /* control 1, target 0 */" \
+"            const uint64_t p = i + j + (cbit & 0u); /* control 1, target 0 */"
 
 mutate "nest built from the wrong qubit pair" "$GATES" \
 "const ctrl_nest n = nest_for(control, target);" \
 "const ctrl_nest n = nest_for(control, control);"
 
 mutate "swap exchanges the wrong index pair" "$GATES" \
-"const uint64_t p = row + k + abit;
-                const uint64_t q = row + k + bbit;" \
-"const uint64_t p = row + k;
-                const uint64_t q = row + k + abit + bbit;"
+"            const uint64_t p = i + j + abit;
+            const uint64_t q = i + j + bbit;" \
+"            const uint64_t p = i + j;
+            const uint64_t q = i + j + abit + bbit;"
 
 mutate "mcx control mask test inverted" "$GATES" \
 "if ((lo & mask) != mask) {" \
@@ -198,6 +198,82 @@ echo "-- sampling"
 mutate "draws left unsorted" "$MEASURE" \
 "    heapsort_u64(slots, k);" \
 "    heapsort_u64(slots, 0u);"
+
+echo
+echo "-- phase 4 fast paths"
+mutate "diagonal path swaps the two halves" "$GATES" \
+"            if (!skip_lo) {
+                scale_run(re + p, im + p, n.lo_limit, a_re, a_im);
+            }
+            if (!skip_hi) {
+                scale_run(re + q, im + q, n.lo_limit, d_re, d_im);
+            }" \
+"            if (!skip_lo) {
+                scale_run(re + p, im + p, n.lo_limit, d_re, d_im);
+            }
+            if (!skip_hi) {
+                scale_run(re + q, im + q, n.lo_limit, a_re, a_im);
+            }"
+
+mutate "unit-entry skip inverted" "$GATES" \
+"    const int skip_lo = is_one(a_re, a_im);
+    const int skip_hi = is_one(d_re, d_im);" \
+"    const int skip_lo = !is_one(a_re, a_im);
+    const int skip_hi = !is_one(d_re, d_im);"
+
+mutate "exchange drops the imaginary half" "$GATES" \
+"        const qs_real t_re = a_re[i], t_im = a_im[i];
+        a_re[i] = b_re[i];
+        a_im[i] = b_im[i];" \
+"        const qs_real t_re = a_re[i], t_im = a_im[i] * QS_C(0.0);
+        a_re[i] = b_re[i];
+        a_im[i] = b_im[i];"
+
+mutate "real butterfly loses a coefficient" "$GATES" \
+"        a_re[i] = a00 * x_re + a01 * y_re;
+        a_im[i] = a00 * x_im + a01 * y_im;" \
+"        a_re[i] = a00 * x_re + a01 * y_re;
+        a_im[i] = a00 * x_im + a00 * y_im;"
+
+mutate "diagonal matrices take the general path" "$GATES" \
+"        return QSIM_GATE_DIAGONAL;" \
+"        return QSIM_GATE_GENERAL;"
+
+mutate "antidiagonal treated as plain exchange" "$GATES" \
+"    const int plain = is_one(b_re, b_im) && is_one(c_re, c_im);
+
+    if (stride == 1u) {" \
+"    const int plain = is_one(b_re, b_im) || is_one(c_re, c_im);
+
+    if (stride == 1u) {"
+
+mutate "single-element ctrl nest uses the wrong index" "$GATES" \
+"                const qs_real t_re = re[p], t_im = im[p];
+                re[p] = re[q];
+                im[p] = im[q];
+                re[q] = t_re;
+                im[q] = t_im;
+            }
+        }
+        return;
+    }
+
+    for (uint64_t i = 0; i < dim; i += n.hi_span) {
+        for (uint64_t j = 0; j < n.hi_limit; j += n.mid_span) {
+            const uint64_t p = i + j + cbit;" \
+"                const qs_real t_re = re[p], t_im = im[p];
+                re[p] = re[p];
+                im[p] = im[q];
+                re[q] = t_re;
+                im[q] = t_im;
+            }
+        }
+        return;
+    }
+
+    for (uint64_t i = 0; i < dim; i += n.hi_span) {
+        for (uint64_t j = 0; j < n.hi_limit; j += n.mid_span) {
+            const uint64_t p = i + j + cbit;"
 
 echo
 echo "-- qasm parser"

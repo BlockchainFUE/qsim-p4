@@ -9,8 +9,8 @@ RISC-V HP cores, plus an honest account of where single precision stops being go
 
 ## Status
 
-**Phase 2 complete**: the state-vector core and the OpenQASM 2.0 parser both work and are
-verified on the host.
+**Phase 2 complete, phase 4 under way**: the state-vector core, the OpenQASM 2.0 parser and
+the specialised gate kernels all work and are verified on the host.
 
 - **Core.** Dense registers, the full gate set (H, X, Y, Z, S, S-dagger, T, T-dagger, Rx, Ry,
   Rz, P, U, CX, CZ, CRz, CP, SWAP, CCX, multi-controlled X), projective measurement with
@@ -20,8 +20,8 @@ verified on the host.
   a classical register. A circuit is parsed once into a flat instruction list and can then be
   run any number of times.
 
-41 test executables pass in both the single- and double-precision configurations, clean under
-AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 28 of 31
+43 test executables pass in both the single- and double-precision configurations, clean under
+AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 35 of 38
 injected defects; the three survivors are documented in [CLAUDE.md](CLAUDE.md).
 
 The largest thing it runs so far is Shor's algorithm factoring 15
@@ -34,8 +34,9 @@ Measured accuracy: worst deviation from an independent dense reference is 1.19e-
 precision, the norm drifts 1.97e-06 over 1000 random gates, and every built-in gate agrees
 with its qelib1.inc definition to 8.94e-08.
 
-Next: the gate kernel (phase 4), then the single-precision error study (phase 5). The ESP-IDF
-port comes after both. Nothing has been built for or run on hardware yet.
+Next: the two-core split and SIMD, which finish phase 4, then the single-precision error
+study (phase 5). The ESP-IDF port comes after both. Nothing has been built for or run on
+hardware yet.
 
 ## Running a circuit
 
@@ -60,65 +61,38 @@ Example circuits live in [circuits/](circuits): `bell.qasm`, `ghz3.qasm`, `qft3.
 ## Speed
 
 `./build/qsim_bench` sweeps the kernel by register size, sweeps Shor by counting-register
-width, and times whole circuits. On one core of an Apple M-series host, in single precision:
+width, and times whole circuits. On one core of an Apple M-series host, in single precision,
+at 22 qubits (4.2M amplitudes), in nanoseconds per amplitude:
 
-| qubits | amplitudes | state | `h q[0]` | `h q[n-1]` |
-|---|---|---|---|---|
-| 16 | 65,536 | 0.5 MiB | 0.046 ms | 0.011 ms |
-| 20 | 1,048,576 | 8 MiB | 0.734 ms | 0.199 ms |
-| 22 | 4,194,304 | 32 MiB | 2.945 ms | 0.829 ms |
+| gate | on qubits 0-1 | on the top qubits |
+|---|---|---|
+| h | 0.205 | 0.191 |
+| z, t | 0.338 | 0.081 |
+| x, y | 0.247 | 0.186 |
+| cx | 0.225 | 0.074 |
+| cz, cp | 0.298 | 0.039 |
 
-Both columns are the same gate; the difference is the target qubit. With target 0 the inner
-loop runs a single iteration per pair and the cost is loop overhead, which is the first thing
-phase 4 goes after.
+Every gate is a full sweep of the state vector, so the useful unit is per amplitude rather
+than per gate. The two columns are the same gate acting on different qubits: the target
+decides the stride, and the stride decides how the loop behaves.
+
+The kernel picks a different loop depending on what the matrix actually does - a diagonal
+leaves the two halves independent, an antidiagonal exchanges them, and a matrix with a 1 in
+the corner leaves half the vector untouched. Against the phase 1 kernel, which ran everything
+through one general butterfly, that is 1.2x to 8x per gate and **2.0x to 2.7x on whole
+workloads**: Shor at 16 qubits with 28,774 instructions went from 1074 ms to 400 ms, and
+8-qubit circuits from 51,800 to 103,900 per second, with bit-identical results.
+
+The phase 1 kernel is still in the binary, frozen, as `qsim_apply_1q_ref`. Every
+specialisation is checked against it amplitude by amplitude, demanding identical
+floating-point results rather than agreement to a tolerance.
 
 Shor with the counting register widened, every controlled `U^(2^j)` written out literally:
-18 qubits and 114,822 instructions take 47 ms to parse and 17 s to run, and the measured
-phases are still exactly on the multiples of `2^n/4` that a period of 4 demands. Whole
-8-qubit circuits run at about 52,000 per second.
+18 qubits and 114,822 instructions take 47 ms to parse and 6.4 s to run, and the measured
+phases are still exactly on the multiples of `2^n/4` that a period of 4 demands.
 
 These are host numbers on hardware that is not the point of the project; the ESP32-P4 figures
-arrive with phase 3.
-
-## Quick start
-
-Needs CMake >= 3.20 and a C11 compiler. Nothing else.
-
-```sh
-cmake -S host -B build -G Ninja
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-The core is plain portable C11, so this works on Linux and macOS, x86-64 and arm64, with no
-ESP-IDF installed. That is a design constraint rather than a convenience: every part of the
-simulator except memory placement, threading and timing is verified on a host before it
-reaches the target.
-
-## Layout
-
-```
-components/qsim_core/      portable C11: state vector, gate kernels, measurement, RNG
-components/qasm_parser/    OpenQASM 2.0 subset parser and interpreter
-components/qsim_platform/  memory placement, timing, core count - the only porting seam
-main/                      ESP-IDF console application (phase 3)
-host/                      native CMake build, tests and benchmarks
-circuits/                  example .qasm circuits
-tools/                     reference generation, verification, lint
-```
-
-## Design notes
-
-- **Single precision throughout.** The P4 FPU has no double, so one `double` in a hot loop
-  invokes soft-float emulation. Three independent layers keep it out; see CLAUDE.md.
-- **Structure of arrays.** Real and imaginary amplitude halves live in separate contiguous
-  arrays so the vectorised kernel needs no shuffles.
-- **Gates are FFT butterflies.** A single-qubit gate is a radix-2 butterfly with stride
-  `2^k` - the same access pattern as a decimation-in-time FFT, with constant coefficients
-  instead of twiddle factors. Blocks are independent, which is what makes the two-core split
-  in phase 4 straightforward.
-- **Every gate is a full sweep of the state vector**, so once the vector lives in PSRAM the
-  cost is memory bandwidth, not arithmetic.
+come with the port.
 
 ## Licence
 

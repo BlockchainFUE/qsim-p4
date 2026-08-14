@@ -50,9 +50,9 @@ tens of seconds.
 
 It checks as well as measures: every Shor outcome must be a multiple of `2^n/4`, so a size
 that had lost the phase would report a wrong answer rather than a fast one. The two `h`
-columns are the same gate on a low and a high target qubit, and the ratio between them - about
-3.5x on the host, in favour of the high one - is the low-target-qubit penalty phase 4 exists
-to remove.
+columns are the same gate on a low and a high target qubit; that ratio was 3.5x before the
+phase 4 specialisations and is about 1.1x now. The `_ref` rows run the frozen phase 1 kernel
+from the same binary, which is the only fair way to state what the specialisations bought.
 
 ### Mutation testing
 
@@ -183,6 +183,72 @@ The supported grammar and the fixed limits are documented in
   reserved for calling the API wrongly, and every malformed program returns NULL with a line,
   a column and a message.
 
+## Kernel specialisation
+
+Phase 1 sent every gate through one general butterfly, and the benchmark showed exactly what
+that cost: h, z, x and y all took 0.70 ns per amplitude, to the third digit, because a sign
+flip and a full U ran the same sixteen multiplications. Three things are exploited now.
+
+**The shape of the matrix.** `qsim_classify_1q` sorts a 2x2 into identity, diagonal,
+antidiagonal or general by exact comparison against 0 and 1 - the question is whether the
+arithmetic being skipped is exactly the identity, not whether the matrix is nearly something.
+A diagonal leaves the two halves independent, so each is a contiguous run scaled by a
+constant; an antidiagonal exchanges them; X exchanges them with no arithmetic at all.
+
+**A unit entry.** When m00 is exactly 1 the lower half is not read and not written. Z, S, T
+and P get half the vector for free; CZ and CP, which already only touch the control-is-one
+half, end up touching a quarter. The arithmetic saving is unconditional, the bandwidth saving
+only materialises once a run is at least a cache line long.
+
+**The stride.** With both operands among the low qubits the innermost run is one element, and
+a loop around one element costs more than the element. Those cases get the body written out.
+This was worth 2.4x on swap and 1.9x on cz, and finding it took the benchmark: the first
+attempt put the escape inside the shared run helper, which did nothing, because the cost was
+the loop and not the call.
+
+Two rules follow from measurement rather than taste, and both are load-bearing:
+
+- **A gate with a constant matrix calls its specialised kernel directly**; only
+  `qsim_apply_1q` classifies at run time. Routing `qsim_h` through the classifier costs about
+  1.4x, because what makes H fast is the compiler folding its exact zeros into the loop, and
+  a dispatch layer hides them.
+- **The general path asks whether the matrix is real** rather than hoping the compiler
+  notices. H and Ry then take eight multiplications instead of sixteen. Phase 1 got that
+  saving by accident through constant folding; asking directly is worth 1.4x and does not
+  depend on the inliner's mood.
+
+`-ffp-contract=off` is set for the core and the parser. It stops the compiler fusing a
+multiply and an add wherever it likes, which the specialisations cannot tolerate: the same
+product rounded once in one path and twice in the other breaks the bit-for-bit agreement with
+the reference kernel, and the phase 5 error study would be measuring the compiler as much as
+single precision. Measured cost on this host: none - the same table to within run-to-run
+noise, with and without.
+
+### Measured, at 22 qubits, in nanoseconds per amplitude
+
+Low means the gate acts on qubits 0 and 1, high means it acts on the top ones. Both columns
+are the same gate over the same 4.2M amplitudes.
+
+| gate | phase 1 low | now | phase 1 high | now |
+|---|---|---|---|---|
+| h | 0.706 | **0.205** | 0.201 | 0.191 |
+| u | 0.743 | **0.349** | 0.209 | *0.278* |
+| z, t | 0.702 | **0.338** | 0.194 | **0.081** |
+| rz | 0.746 | **0.524** | 0.208 | 0.186 |
+| x, y | 0.715 | **0.247** | 0.195 | 0.186 |
+| cx | 0.435 | **0.225** | 0.324 | **0.074** |
+| cz, cp | 0.434 | **0.298** | 0.325 | **0.039** |
+| swap | 0.303 | **0.244** | 0.201 | **0.075** |
+
+End to end: Shor at 16 qubits with 28,774 instructions drops from 1074 ms to 400 ms, and
+whole 8-qubit circuits go from 51,800 to 103,900 per second - with bit-identical measurement
+outcomes over 20,000 shots, which is its own cross-check.
+
+One cell is a regression and stays documented rather than hidden: **u on a high qubit, 0.209
+to 0.278**. Phase 1 was faster there by accident. `mat_u` writes an exact zero into m00's
+imaginary part, and with the whole chain inlined into `qsim_u` the compiler folded it; behind
+the classifier it cannot. The same gate is 2.1x faster on low qubits, which is the trade.
+
 ## How the kernel is verified
 
 Four layers, deliberately different in kind, because they fail differently:
@@ -201,7 +267,16 @@ Four layers, deliberately different in kind, because they fail differently:
    analytic rotation phases, and the composition identities T^2 = S, S^2 = Z, T^4 = Z. These
    check the physics rather than self-consistency, including global phases that
    probabilities cannot see.
-4. **Long random circuits** (`test_random.c`). Norm after 1000 random gates and
+4. **The specialisations against the frozen kernel** (`test_fastpath.c`). Phase 4 gave
+   `qsim_apply_1q` four kernels to choose between, and the failure mode of that is a fast
+   path wrong in a way the general one is not - which hides from every test built on Bell
+   states and rotation identities, because those exercise the very path that is broken. So
+   `qsim_gates_ref.c` holds the phase 1 kernel verbatim and must never be optimised, and this
+   suite compares every specialisation against it over every matrix class, every target and
+   every operand order, demanding *identical floating-point results* rather than agreement to
+   a tolerance. The classification is pinned too: without that, a bug that called everything
+   general would leave the fast paths dead and every other assertion would still pass.
+5. **Long random circuits** (`test_random.c`). Norm after 1000 random gates and
    reversibility of a random circuit against its own inverse. Measured drift:
    **1.97e-06** norm, **5.01e-06** return-to-zero, against a 1e-4 tolerance; 7.8e-15 and
    1.6e-14 in double. That norm figure is the first datum of the phase 5 error study.
@@ -241,7 +316,7 @@ column and a message that names the actual mistake. Four suites, again different
 
 ### Known uncovered paths
 
-`tools/mutation_test.sh` kills 28 of 31 mutants. The three survivors are known, and each is a
+`tools/mutation_test.sh` kills 35 of 38 mutants. The three survivors are known, and each is a
 deliberate decision rather than an oversight:
 
 | Survivor | Why it survives | Plan |
@@ -285,9 +360,9 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 41 tests green, 28/31 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 43 tests green, 35/38 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
-| 4 | unrolling, dual-core split, SIMD, diagonal fast path | next |
+| 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths done**, 2.0-2.7x end to end; dual-core and SIMD pending |
 | 5 | numerical verification against Qiskit, error study, benchmarks | not started; `host/bench/` exists |
 | 6 | QCL-style interpreter | not requested |
 

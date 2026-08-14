@@ -33,6 +33,24 @@ struct qsim_state {
 };
 
 /*
+ * What a 2x2 matrix lets the kernel skip. Computed from the matrix by exact
+ * comparison against 0 and 1, not by approximate tests: the question is whether
+ * the arithmetic being skipped is exactly the identity.
+ *
+ * Declared here rather than kept static so host/tests/test_fastpath.c can pin
+ * the classification itself. Without that, a bug that classified everything as
+ * general would leave the fast paths dead and every other test would still pass.
+ */
+typedef enum {
+    QSIM_GATE_IDENTITY,     /* diag(1, 1): nothing to do */
+    QSIM_GATE_DIAGONAL,     /* m01 = m10 = 0: the halves are independent */
+    QSIM_GATE_ANTIDIAGONAL, /* m00 = m11 = 0: the halves are exchanged */
+    QSIM_GATE_GENERAL
+} qsim_gate_class;
+
+qsim_gate_class qsim_classify_1q(const qs_real m[8]);
+
+/*
  * Marks API that is declared but not yet implemented in the current phase.
  * Fails loudly rather than returning a plausible wrong answer; the assert is
  * intentionally not compiled out, since reaching one is a programming error

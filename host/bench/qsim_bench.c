@@ -197,6 +197,35 @@ static void g_cp(qsim_state *s, unsigned a, unsigned b)
 }
 static void g_swap(qsim_state *s, unsigned a, unsigned b) { qsim_swap(s, a, b); }
 
+/* The frozen phase 1 kernel, run from the same binary on the same register: the
+ * only fair way to say what the specialisations bought, since everything else
+ * about the build is identical. */
+static const qs_real MAT_H[8] = {
+    QS_SQRT1_2, QS_C(0.0), QS_SQRT1_2,  QS_C(0.0),
+    QS_SQRT1_2, QS_C(0.0), -QS_SQRT1_2, QS_C(0.0)
+};
+static const qs_real MAT_X[8] = {
+    QS_C(0.0), QS_C(0.0), QS_C(1.0), QS_C(0.0),
+    QS_C(1.0), QS_C(0.0), QS_C(0.0), QS_C(0.0)
+};
+
+static void g_h_ref(qsim_state *s, unsigned a, unsigned b)
+{
+    (void)b;
+    qsim_apply_1q_ref(s, a, MAT_H);
+}
+
+static void g_x_ref(qsim_state *s, unsigned a, unsigned b)
+{
+    (void)b;
+    qsim_apply_1q_ref(s, a, MAT_X);
+}
+
+static void g_cx_ref(qsim_state *s, unsigned a, unsigned b)
+{
+    qsim_apply_ctrl_1q_ref(s, a, b, MAT_X);
+}
+
 static const struct {
     const char *name;
     const char *what;
@@ -204,13 +233,16 @@ static const struct {
     unsigned arity;
 } GATE_CASES[] = {
     {"h",    "general",              g_h,    1u},
+    {"h_ref", "general, phase 1",    g_h_ref, 1u},
     {"u",    "general",              g_u,    1u},
     {"z",    "diagonal, m00 = 1",    g_z,    1u},
     {"t",    "diagonal, m00 = 1",    g_t,    1u},
     {"rz",   "diagonal",             g_rz,   1u},
     {"x",    "exchange",             g_x,    1u},
+    {"x_ref", "exchange, phase 1",   g_x_ref, 1u},
     {"y",    "antidiagonal",         g_y,    1u},
     {"cx",   "exchange, controlled", g_cx,   2u},
+    {"cx_ref", "controlled, phase 1", g_cx_ref, 2u},
     {"cz",   "diagonal, controlled", g_cz,   2u},
     {"cp",   "diagonal, controlled", g_cp,   2u},
     {"swap", "permutation",          g_swap, 2u}

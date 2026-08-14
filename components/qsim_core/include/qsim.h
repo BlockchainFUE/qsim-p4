@@ -127,6 +127,25 @@ void qsim_apply_ctrl_1q(qsim_state *s, unsigned control, unsigned target,
 void qsim_apply_mcx(qsim_state *s, const unsigned *controls, unsigned n_ctrl,
                     unsigned target);
 
+/*
+ * The phase 1 kernels, frozen: one loop nest, one 2x2 matrix, no inspection of
+ * the matrix and no specialisation by stride. Same contract and same results as
+ * the two functions above, only slower.
+ *
+ * They are part of the API because they are the cross-check. The functions above
+ * choose between several kernels depending on the shape of the matrix, and the
+ * failure mode of that is a fast path that is wrong in a way the general one is
+ * not; comparing against a kernel that was verified before any of it existed is
+ * what rules that out. host/tests/test_fastpath.c does exactly that, and demands
+ * identical floating-point results rather than agreement to a tolerance, since
+ * the specialisations may skip arithmetic but never reassociate it.
+ *
+ * Not for production use: they are here to be measured and compared against.
+ */
+void qsim_apply_1q_ref(qsim_state *s, unsigned target, const qs_real m[8]);
+void qsim_apply_ctrl_1q_ref(qsim_state *s, unsigned control, unsigned target,
+                            const qs_real m[8]);
+
 /* Derived single-qubit gates. */
 void qsim_h(qsim_state *s, unsigned q);
 void qsim_x(qsim_state *s, unsigned q);

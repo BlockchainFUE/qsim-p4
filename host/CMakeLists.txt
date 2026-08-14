@@ -52,6 +52,24 @@ set(QSIM_KERNEL_WARNINGS
     -Wpointer-arith
     -Wvla)
 
+# Floating-point behaviour of the kernel, as opposed to its warnings.
+#
+# -ffp-contract=off stops the compiler fusing a multiply and an add into an FMA,
+# which it is otherwise free to do wherever it likes: Clang defaults to `on` and
+# GCC to `fast`. Two reasons this project cannot have that:
+#
+#   - the phase 4 specialisations must agree with the frozen reference kernel to
+#     the last bit, and they cannot if the same product is rounded once in one
+#     path and twice in the other. That equality is the strongest check
+#     available on a fast path, and it is worth more than an FMA;
+#   - the phase 5 error study compares the float build against the double one to
+#     measure single precision. With contraction on it would also be measuring
+#     which expressions this particular compiler happened to fuse, on a target
+#     whose compiler will fuse different ones.
+#
+# The cost is measured rather than assumed: see the phase 4 notes in CLAUDE.md.
+set(QSIM_KERNEL_FP -ffp-contract=off)
+
 # Tests are held to -Werror but not to the floating-point flags: printf's varargs
 # promote to double by definition, and forcing a cast at every diagnostic print
 # would add noise without protecting anything that ships.
@@ -69,6 +87,7 @@ endif()
 set(QSIM_CORE_SOURCES
     "${QSIM_CORE_DIR}/qsim_state.c"
     "${QSIM_CORE_DIR}/qsim_gates.c"
+    "${QSIM_CORE_DIR}/qsim_gates_ref.c"
     "${QSIM_CORE_DIR}/qsim_measure.c"
     "${QSIM_CORE_DIR}/qsim_rng.c"
     "${QSIM_PLATFORM_DIR}/qsim_platform_host.c")
@@ -81,7 +100,8 @@ function(qsim_define_core target)
         "${QSIM_CORE_DIR}/include"
         "${QSIM_PLATFORM_DIR}/include")
     target_include_directories(${target} PRIVATE "${QSIM_CORE_DIR}")
-    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS})
+    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS}
+                                             ${QSIM_KERNEL_FP})
     if(ARGN)
         target_compile_definitions(${target} PUBLIC ${ARGN})
     endif()
@@ -115,7 +135,8 @@ function(qsim_define_qasm target core)
     add_library(${target} STATIC ${QASM_SOURCES})
     target_include_directories(${target} PUBLIC "${QASM_DIR}/include")
     target_include_directories(${target} PRIVATE "${QASM_DIR}")
-    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS})
+    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS}
+                                             ${QSIM_KERNEL_FP})
     target_link_libraries(${target} PUBLIC ${core})
 endfunction()
 
@@ -155,6 +176,7 @@ set(QSIM_SUITES
     test_gates_vs_dense
     test_gates_basic
     test_gates_ctrl
+    test_fastpath
     test_rotations
     test_measure
     test_random)
@@ -180,6 +202,12 @@ foreach(suite IN LISTS QASM_SUITES)
     qsim_add_test(${suite} qasm_parser)
     qsim_add_test(${suite} qasm_parser_f64)
 endforeach()
+
+# test_fastpath pins the matrix classification, which is internal to the core:
+# without that, a bug that classified every matrix as general would leave the
+# phase 4 fast paths dead and every other assertion would still pass.
+target_include_directories(test_fastpath PRIVATE "${QSIM_CORE_DIR}")
+target_include_directories(test_fastpath_f64 PRIVATE "${QSIM_CORE_DIR}")
 
 # The lexer suite is the one test that reaches past the public API: tokens are
 # an implementation detail of the parser, but positions in error messages are
