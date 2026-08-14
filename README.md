@@ -20,9 +20,9 @@ the specialised gate kernels all work and are verified on the host.
   a classical register. A circuit is parsed once into a flat instruction list and can then be
   run any number of times.
 
-43 test executables pass in both the single- and double-precision configurations, clean under
-AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 35 of 38
-injected defects; the three survivors are documented in [CLAUDE.md](CLAUDE.md).
+45 test executables pass in both the single- and double-precision configurations, clean under
+AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 37 of 41
+injected defects; the four survivors are documented in [CLAUDE.md](CLAUDE.md).
 
 The largest thing it runs so far is Shor's algorithm factoring 15
 ([circuits/shor15.qasm](circuits/shor15.qasm), 8 qubits): phase estimation over
@@ -34,9 +34,13 @@ Measured accuracy: worst deviation from an independent dense reference is 1.19e-
 precision, the norm drifts 1.97e-06 over 1000 random gates, and every built-in gate agrees
 with its qelib1.inc definition to 8.94e-08.
 
-Next: the two-core split and SIMD, which finish phase 4, then the single-precision error
-study (phase 5). The ESP-IDF port comes after both. Nothing has been built for or run on
-hardware yet.
+Gates also split across cores, with bit-identical results however many workers they are
+divided between. On this host that is worth 2.4x at best and nothing at all on registers too
+small or too large - the kernel is bound by memory bandwidth, not arithmetic, which is a
+result worth having before the port rather than after it.
+
+Next: SIMD, which waits for the target, and the single-precision error study (phase 5). The
+ESP-IDF port comes after both. Nothing has been built for or run on hardware yet.
 
 ## Running a circuit
 

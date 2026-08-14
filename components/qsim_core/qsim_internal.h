@@ -30,6 +30,9 @@ struct qsim_state {
 
     qsim_mem_hint hint;
     qsim_rng rng;
+
+    /* Workers a gate may split across; 1 is serial. See qsim_set_workers. */
+    unsigned workers;
 };
 
 /*

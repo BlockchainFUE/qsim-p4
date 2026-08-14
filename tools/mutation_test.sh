@@ -116,13 +116,13 @@ mutate "matrix transposed (b and c swapped)" "$GATES" \
     const qs_real z10_re = m[QSIM_M01_RE], z10_im = m[QSIM_M01_IM];"
 
 mutate "qubit order mirrored (n-1-target)" "$GATES" \
-"static void general_1q(qsim_state *s, unsigned target, const qs_real *restrict m)
+"static void general_1q(qsim_state *s, unsigned target, const qs_real *restrict m,
+                       const gate_slice *sl)
 {
-    const uint64_t dim = s->dim;
     const uint64_t stride = UINT64_C(1) << target;" \
-"static void general_1q(qsim_state *s, unsigned target, const qs_real *restrict m)
+"static void general_1q(qsim_state *s, unsigned target, const qs_real *restrict m,
+                       const gate_slice *sl)
 {
-    const uint64_t dim = s->dim;
     const uint64_t stride = UINT64_C(1) << (s->n_qubits - 1u - target);"
 
 mutate "complex product sign flipped" "$GATES" \
@@ -132,18 +132,24 @@ mutate "complex product sign flipped" "$GATES" \
 echo
 echo "-- two-qubit nest"
 mutate "acts on the control=0 half" "$GATES" \
-"            const uint64_t p = i + j + cbit; /* control 1, target 0 */" \
-"            const uint64_t p = i + j + (cbit & 0u); /* control 1, target 0 */"
+"                const uint64_t p = i + j + cbit;
+                const uint64_t q = p + tbit;
+
+                const qs_real x_re = re[p], x_im = im[p];" \
+"                const uint64_t p = i + j + (cbit & 0u);
+                const uint64_t q = p + tbit;
+
+                const qs_real x_re = re[p], x_im = im[p];"
 
 mutate "nest built from the wrong qubit pair" "$GATES" \
 "const ctrl_nest n = nest_for(control, target);" \
 "const ctrl_nest n = nest_for(control, control);"
 
 mutate "swap exchanges the wrong index pair" "$GATES" \
-"            const uint64_t p = i + j + abit;
-            const uint64_t q = i + j + bbit;" \
-"            const uint64_t p = i + j;
-            const uint64_t q = i + j + abit + bbit;"
+"                const uint64_t p = i + j + abit;
+                const uint64_t q = i + j + bbit;" \
+"                const uint64_t p = i + j;
+                const uint64_t q = i + j + abit + bbit;"
 
 mutate "mcx control mask test inverted" "$GATES" \
 "if ((lo & mask) != mask) {" \
@@ -203,16 +209,16 @@ echo
 echo "-- phase 4 fast paths"
 mutate "diagonal path swaps the two halves" "$GATES" \
 "            if (!skip_lo) {
-                scale_run(re + p, im + p, n.lo_limit, a_re, a_im);
+                scale_run(re + p, im + p, sl->off_count, a_re, a_im);
             }
             if (!skip_hi) {
-                scale_run(re + q, im + q, n.lo_limit, d_re, d_im);
+                scale_run(re + q, im + q, sl->off_count, d_re, d_im);
             }" \
 "            if (!skip_lo) {
-                scale_run(re + p, im + p, n.lo_limit, d_re, d_im);
+                scale_run(re + p, im + p, sl->off_count, d_re, d_im);
             }
             if (!skip_hi) {
-                scale_run(re + q, im + q, n.lo_limit, a_re, a_im);
+                scale_run(re + q, im + q, sl->off_count, a_re, a_im);
             }"
 
 mutate "unit-entry skip inverted" "$GATES" \
@@ -252,28 +258,32 @@ mutate "single-element ctrl nest uses the wrong index" "$GATES" \
                 re[p] = re[q];
                 im[p] = im[q];
                 re[q] = t_re;
-                im[q] = t_im;
-            }
-        }
-        return;
-    }
-
-    for (uint64_t i = 0; i < dim; i += n.hi_span) {
-        for (uint64_t j = 0; j < n.hi_limit; j += n.mid_span) {
-            const uint64_t p = i + j + cbit;" \
+                im[q] = t_im;" \
 "                const qs_real t_re = re[p], t_im = im[p];
                 re[p] = re[p];
                 im[p] = im[q];
                 re[q] = t_re;
-                im[q] = t_im;
-            }
-        }
-        return;
-    }
+                im[q] = t_im;"
 
-    for (uint64_t i = 0; i < dim; i += n.hi_span) {
-        for (uint64_t j = 0; j < n.hi_limit; j += n.mid_span) {
-            const uint64_t p = i + j + cbit;"
+mutate "slice leaves a gap between workers" "$GATES" \
+"    *first = base * w + (w < extra ? w : extra);" \
+"    *first = base * w;"
+
+mutate "slices overlap by one" "$GATES" \
+"    *count = base + (w < extra ? 1u : 0u);" \
+"    *count = base + 1u;"
+
+mutate "KNOWN: split by runs rather than by blocks" "$GATES" \
+"    if (outer >= (uint64_t)n_workers) {
+        split(outer, worker, n_workers, &sl.outer_first, &sl.outer_count);
+    } else {
+        split(run, worker, n_workers, &sl.off_first, &sl.off_count);
+    }" \
+"    if (outer >= (uint64_t)n_workers) {
+        split(run, worker, n_workers, &sl.off_first, &sl.off_count);
+    } else {
+        split(outer, worker, n_workers, &sl.outer_first, &sl.outer_count);
+    }"
 
 echo
 echo "-- qasm parser"
@@ -378,10 +388,10 @@ mutate "KNOWN: Kahan compensation dropped" "$MEASURE" \
 
 echo
 echo "killed: $killed   survived: $survived   unusable: $broken"
-echo "(3 survivors are expected and documented in CLAUDE.md; more than that is a"
+echo "(4 survivors are expected and documented in CLAUDE.md; more than that is a"
 echo " regression in the test suite, not in the kernel)"
 
-if [ "$survived" -gt 3 ] || [ "$broken" -gt 0 ]; then
+if [ "$survived" -gt 4 ] || [ "$broken" -gt 0 ]; then
     exit 1
 fi
 exit 0

@@ -28,6 +28,7 @@ Options:
 | Option | Effect |
 |---|---|
 | `-DQSIM_SANITIZE=ON` | AddressSanitizer + UndefinedBehaviorSanitizer |
+| `-DQSIM_SANITIZE_THREAD=ON` | ThreadSanitizer, for the parallel gate kernel. ASan does not detect races, and the two cannot be combined |
 | `-DCMAKE_BUILD_TYPE=Debug` | no optimisation, full assertions (default is `RelWithDebInfo`) |
 
 Run one suite: `ctest --test-dir build -R test_rng --output-on-failure`.
@@ -224,6 +225,46 @@ the reference kernel, and the phase 5 error study would be measuring the compile
 single precision. Measured cost on this host: none - the same table to within run-to-run
 noise, with and without.
 
+### Splitting a gate across cores
+
+Blocks of the butterfly are independent, so a gate divides with one barrier and no
+coordination: workers write disjoint runs and never accumulate into anything shared. A gate
+therefore produces **bit-identical results however many workers it was divided between**,
+which `host/tests/test_parallel.c` asserts with `==` rather than a tolerance, and which
+ThreadSanitizer (`-DQSIM_SANITIZE_THREAD=ON`) confirms has no races.
+
+What divides is either the runs or the inside of a run, whichever is large enough: a gate on
+qubit 0 has dim/2 runs of one element, a gate on the top qubit has one run of dim/2, and
+slicing the wrong one of those would give a worker nothing to do or make two of them share a
+cache line on every store.
+
+`qsim_platform.h` gained one function for this, `qsim_plat_parallel`, and deliberately no
+policy: how many workers a gate deserves and the size below which threading costs more than
+it saves are kernel decisions, since they depend on the shape of the work.
+
+**The measured result is that this matters much less than it looks like it should**, and the
+number that matters for the P4 is the one at the bottom:
+
+| register | state | best speedup, 8 cores |
+|---|---|---|
+| 2^16 | 0.5 MB | **0.5x** - splitting *doubles* the cost |
+| 2^18 | 2 MB | 1.4x |
+| 2^20 | 8 MB | 2.4x |
+| 2^22 | 32 MB | 1.3x |
+| 2^24 | 128 MB | 1.1x |
+
+The curve has a peak because two different things bound it. Below 2^19 the gate is over before
+a worker can be woken, which is why `QSIM_PARALLEL_MIN_DIM` is 2^19 and why asking for
+workers on a small register is ignored. Above it, the state stops fitting in cache and every
+worker queues for the same memory, so a second core buys bandwidth that a single core had
+already nearly saturated.
+
+That is worth stating plainly for phase 3: **the P4's two-core split is unlikely to be worth
+anything like 2x**, because PSRAM is far slower relative to its cores than this host's memory
+is to its own, and the register sizes that fit on the target are exactly the ones where the
+split pays least. The measurement to make there is the same one as here, and the answer may
+well be that the second core is better spent on something other than halving a gate.
+
 ### Measured, at 22 qubits, in nanoseconds per amplitude
 
 Low means the gate acts on qubits 0 and 1, high means it acts on the top ones. Both columns
@@ -316,7 +357,7 @@ column and a message that names the actual mistake. Four suites, again different
 
 ### Known uncovered paths
 
-`tools/mutation_test.sh` kills 35 of 38 mutants. The three survivors are known, and each is a
+`tools/mutation_test.sh` kills 37 of 41 mutants. The four survivors are known, and each is a
 deliberate decision rather than an oversight:
 
 | Survivor | Why it survives | Plan |
@@ -324,6 +365,7 @@ deliberate decision rather than an oversight:
 | `<` becomes `<=` in the sampling sweep | only differs when a draw lands exactly on a cumulative boundary, a set of measure 2^-24 | none: no test can distinguish them, and the correct convention is documented at the line |
 | strays assigned to `dim-1` instead of the last supported index | the fallback after the sweep is unreachable with a normalised register | kept as defence in depth, documented as untested at the line |
 | Kahan compensation removed from the sampling sweep | drift is ~1e-5 at host-testable register sizes; detecting it statistically would need ~1e10 samples | phase 5: run one seed through the float and double builds at 16 to 20 qubits and compare outcome multisets |
+| the work slicer divides runs where it should divide blocks | genuinely equivalent: both decompositions cover every amplitude exactly once, so only the speed changes. It is kept as a reminder that this suite checks results and not performance - `qsim_bench` is what guards that choice | none |
 
 ## Approved deviations from the original brief
 
@@ -360,9 +402,9 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 43 tests green, 35/38 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 45 tests green, 37/41 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
-| 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths done**, 2.0-2.7x end to end; dual-core and SIMD pending |
+| 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths and the multi-core split done**; SIMD waits for the target |
 | 5 | numerical verification against Qiskit, error study, benchmarks | not started; `host/bench/` exists |
 | 6 | QCL-style interpreter | not requested |
 

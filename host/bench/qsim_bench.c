@@ -43,6 +43,7 @@
  * Usage: qsim_bench [--quick] [--kernel-max n] [--shor-max n] [--shots n]
  */
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,20 @@ typedef struct {
     unsigned kernel_max; /* largest register in the kernel sweep */
     unsigned shor_max;   /* widest counting register in the Shor sweep */
     unsigned shots;      /* shots in the whole-circuit measurement */
+    unsigned workers;    /* 0 means "whatever the platform reports" */
 } options;
+
+/* Every register the benchmark creates honours --workers, so the tables below
+ * describe one configuration rather than a mixture. */
+static qsim_state *bench_alloc(unsigned n_qubits, const options *opt)
+{
+    qsim_state *s = qsim_alloc(n_qubits, QSIM_MEM_AUTO);
+
+    if (s != NULL && opt->workers != 0u) {
+        qsim_set_workers(s, opt->workers);
+    }
+    return s;
+}
 
 /* -- timing helpers -------------------------------------------------------- */
 
@@ -274,7 +288,7 @@ static void bench_gate_classes(const options *opt)
 {
     const unsigned n = opt->kernel_max;
 
-    qsim_state *s = qsim_alloc(n, QSIM_MEM_AUTO);
+    qsim_state *s = bench_alloc(n, opt);
     if (s == NULL) {
         printf("\n  %u-qubit register would not allocate\n", n);
         return;
@@ -298,6 +312,65 @@ static void bench_gate_classes(const options *opt)
                GATE_CASES[i].what, lo * 1000.0 / (double)dim,
                hi * 1000.0 / (double)dim);
     }
+
+    qsim_free(s);
+}
+
+/* -- 1c. how the split scales --------------------------------------------- */
+
+/*
+ * The same gate at the same size, divided more and more ways. Every gate is a
+ * full sweep of the state vector, so this is a bandwidth question rather than an
+ * arithmetic one and the curve should flatten well before it runs out of cores:
+ * what is being shared is the memory system, not the ALUs.
+ *
+ * h on qubit 0 and on the top qubit are both here because they stress different
+ * things - one is a flat walk over adjacent pairs, the other two long streams a
+ * register apart - and they do not have to scale alike.
+ */
+static void bench_scaling(const options *opt)
+{
+    const unsigned n = opt->kernel_max;
+    const unsigned counts[] = {1u, 2u, 3u, 4u, 6u, 8u};
+    const unsigned n_counts = (unsigned)(sizeof counts / sizeof counts[0]);
+
+    qsim_state *s = qsim_alloc(n, QSIM_MEM_AUTO);
+    if (s == NULL) {
+        return;
+    }
+
+    const uint64_t dim = qsim_dim(s);
+    const unsigned reps = reps_for(dim);
+
+    printf("\n-- splitting one gate across workers, %u qubits ---------------\n\n",
+           n);
+    printf("  workers   h q[0]   speedup   h q[n-1]   speedup   cx low   speedup\n");
+
+    double base_lo = 0.0, base_hi = 0.0, base_cx = 0.0;
+
+    for (unsigned i = 0; i < n_counts; ++i) {
+        if (counts[i] > qsim_plat_n_cores() && counts[i] != 1u) {
+            continue; /* asking for more workers than cores measures the OS */
+        }
+        qsim_set_workers(s, counts[i]);
+
+        const double lo = time_gate(s, gate_h, 0u, 0u, reps);
+        const double hi = time_gate(s, gate_h, n - 1u, 0u, reps);
+        const double cx = time_gate(s, gate_cx, 0u, 1u, reps);
+
+        if (i == 0u) {
+            base_lo = lo;
+            base_hi = hi;
+            base_cx = cx;
+        }
+
+        printf("  %7u %8.3f ms %7.2fx %9.3f ms %7.2fx %7.3f ms %7.2fx\n",
+               counts[i], lo / 1000.0, base_lo / lo, hi / 1000.0, base_hi / hi,
+               cx / 1000.0, base_cx / cx);
+    }
+
+    printf("\n  %" PRIu64 " gates were split in total during this run\n",
+           qsim_plat_parallel_jobs());
 
     qsim_free(s);
 }
@@ -418,7 +491,7 @@ static int bench_shor(const options *opt)
             return 1;
         }
 
-        qsim_state *s = qsim_alloc(qasm_n_qubits(p), QSIM_MEM_AUTO);
+        qsim_state *s = bench_alloc(qasm_n_qubits(p), opt);
         if (s == NULL) {
             printf("  %4u    allocation failed\n", n_count);
             qasm_free(p);
@@ -480,7 +553,7 @@ static int bench_shots(const options *opt)
         return 1;
     }
 
-    qsim_state *s = qsim_alloc(qasm_n_qubits(p), QSIM_MEM_AUTO);
+    qsim_state *s = bench_alloc(qasm_n_qubits(p), opt);
     if (s == NULL) {
         qasm_free(p);
         return 1;
@@ -537,7 +610,9 @@ static void usage(void)
            "  --kernel-max   largest register in the kernel sweep (default 22)\n"
            "  --shor-max     widest counting register for Shor (default 12,\n"
            "                 and every extra two qubits costs 16 times as much)\n"
-           "  --shots        shots in the whole-circuit measurement\n");
+           "  --shots        shots in the whole-circuit measurement\n"
+           "  --workers      workers per gate for every table but the scaling\n"
+           "                 one, which sweeps them (default: the core count)\n");
 }
 
 int main(int argc, char **argv)
@@ -546,6 +621,7 @@ int main(int argc, char **argv)
     opt.kernel_max = 22u;
     opt.shor_max = 12u;
     opt.shots = 20000u;
+    opt.workers = 0u;
 
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -567,6 +643,11 @@ int main(int argc, char **argv)
                 usage();
                 return 2;
             }
+        } else if (i + 1 < argc && strcmp(a, "--workers") == 0) {
+            if (!parse_uint_arg(argv[++i], &opt.workers)) {
+                usage();
+                return 2;
+            }
         } else if (i + 1 < argc && strcmp(a, "--shots") == 0) {
             if (!parse_uint_arg(argv[++i], &opt.shots)) {
                 usage();
@@ -582,8 +663,9 @@ int main(int argc, char **argv)
         opt.kernel_max = QSIM_MAX_QUBITS;
     }
 
-    printf("qsim_bench: %s, %u core(s), qs_real = %s\n", qsim_plat_name(),
-           qsim_plat_n_cores(), QS_REAL_NAME);
+    printf("qsim_bench: %s, %u core(s), qs_real = %s, workers = %u\n",
+           qsim_plat_name(), qsim_plat_n_cores(), QS_REAL_NAME,
+           opt.workers != 0u ? opt.workers : qsim_plat_n_cores());
 
     const size_t largest = qsim_plat_largest_free_block(QSIM_MEM_LARGE);
     if (largest != 0u) {
@@ -593,6 +675,7 @@ int main(int argc, char **argv)
 
     bench_kernel(&opt);
     bench_gate_classes(&opt);
+    bench_scaling(&opt);
 
     /* The correctness checks make this a test as well as a measurement: a
      * benchmark that got the wrong answer quickly would be worse than useless. */

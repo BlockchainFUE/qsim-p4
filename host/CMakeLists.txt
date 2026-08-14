@@ -26,6 +26,11 @@ endif()
 
 option(QSIM_SANITIZE "Build with ASan and UBSan" OFF)
 
+# ThreadSanitizer is separate because it cannot be combined with AddressSanitizer
+# and because it only has anything to say about the parallel gate kernel. It is
+# the tool that checks the worker pool's handshake; ASan does not detect races.
+option(QSIM_SANITIZE_THREAD "Build with ThreadSanitizer" OFF)
+
 set(QSIM_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 set(QSIM_CORE_DIR "${QSIM_ROOT}/components/qsim_core")
 set(QSIM_PLATFORM_DIR "${QSIM_ROOT}/components/qsim_platform")
@@ -80,6 +85,11 @@ if(QSIM_SANITIZE)
     add_link_options(-fsanitize=address,undefined)
 endif()
 
+if(QSIM_SANITIZE_THREAD)
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=thread)
+endif()
+
 # ---------------------------------------------------------------------------
 # qsim_core, built twice
 # ---------------------------------------------------------------------------
@@ -105,6 +115,8 @@ function(qsim_define_core target)
     if(ARGN)
         target_compile_definitions(${target} PUBLIC ${ARGN})
     endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(${target} PUBLIC Threads::Threads)
     find_library(QSIM_LIBM m)
     if(QSIM_LIBM)
         target_link_libraries(${target} PUBLIC ${QSIM_LIBM})
@@ -177,6 +189,7 @@ set(QSIM_SUITES
     test_gates_basic
     test_gates_ctrl
     test_fastpath
+    test_parallel
     test_rotations
     test_measure
     test_random)

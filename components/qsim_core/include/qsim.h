@@ -91,6 +91,36 @@ void qsim_free(qsim_state *s);
 /* Back to |00...0>. Does not disturb the RNG stream. */
 void qsim_reset(qsim_state *s);
 
+/*
+ * How many workers gate kernels may split across. 1 is serial; the default is
+ * whatever the platform reports as its core count, which is 2 on the P4.
+ *
+ * Splitting is per gate and needs no coordination: workers write disjoint runs
+ * of amplitudes, so a gate produces bit-identical results however it is divided,
+ * and host/tests/test_parallel.c asserts exactly that. Small registers ignore
+ * the setting - below QSIM_PARALLEL_MIN_DIM amplitudes a gate is over before a
+ * thread can be woken.
+ *
+ * Measurement, sampling and the norm stay serial whatever this says: they are
+ * reductions, and splitting a sum changes its rounding, which is precisely what
+ * the phase 5 error study is trying to measure.
+ */
+void qsim_set_workers(qsim_state *s, unsigned workers);
+unsigned qsim_workers(const qsim_state *s);
+
+/*
+ * Below this many amplitudes a gate is always run serially, whatever the caller
+ * asked for. The number is measured, not guessed: waking a worker costs on the
+ * order of ten microseconds, and on this host splitting a gate is a *loss* below
+ * about 2^18 amplitudes - at 2^16 it doubles the cost of the gate - roughly
+ * break-even at 2^18, and worth 3x at 2^20. 2^19 is the first size where it pays
+ * on every gate rather than on the lucky ones.
+ *
+ * The figure is a property of the machine, not of the algorithm, so the target
+ * will want its own; phase 3 should re-measure it rather than inherit this one.
+ */
+#define QSIM_PARALLEL_MIN_DIM 524288u
+
 /* Reseeds the register's generator. Without this, every register starts from a
  * fixed default seed, so runs are reproducible unless asked otherwise. */
 void qsim_seed(qsim_state *s, uint64_t seed);

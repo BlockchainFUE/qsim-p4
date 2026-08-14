@@ -69,6 +69,7 @@ qsim_state *qsim_alloc(unsigned n_qubits, qsim_mem_hint hint)
     }
 
     s->n_qubits = n_qubits;
+    s->workers = qsim_plat_n_cores();
     s->dim = dim;
     s->hint = hint;
     s->re = (qs_real *)s->block;
@@ -103,6 +104,18 @@ void qsim_reset(qsim_state *s)
 
     /* The RNG is deliberately left alone: resetting the register between shots
      * must not replay the same measurement outcomes. */
+}
+
+void qsim_set_workers(qsim_state *s, unsigned workers)
+{
+    assert(s != NULL);
+    s->workers = workers == 0u ? 1u : workers;
+}
+
+unsigned qsim_workers(const qsim_state *s)
+{
+    assert(s != NULL);
+    return s->workers;
 }
 
 void qsim_seed(qsim_state *s, uint64_t seed)
