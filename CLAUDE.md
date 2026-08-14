@@ -69,8 +69,10 @@ means the test suite regressed.
 
 ### Target
 
-Not yet implemented; phase 3. Will be `idf.py -B build-p4 set-target esp32p4 build flash monitor`
-against ESP-IDF 5.x. Nothing in `components/qsim_core` may acquire an ESP-IDF dependency.
+Not implemented, and deliberately later than phase 4 and phase 5 - see the phase status table.
+Will be `idf.py -B build-p4 set-target esp32p4 build flash monitor` against ESP-IDF 5.x.
+Nothing in `components/qsim_core` may acquire an ESP-IDF dependency in the meantime; that
+constraint is what keeps the port a port rather than a rewrite.
 
 ## Hard constraints
 
@@ -284,14 +286,26 @@ deliberate decision rather than an oversight:
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
 | 2 | OpenQASM 2.0 subset parser | **done**, 41 tests green, 28/31 mutants killed |
-| 3 | ESP-IDF port, L2MEM/PSRAM placement, console | not started |
-| 4 | unrolling, dual-core split, SIMD, diagonal fast path | not started |
+| 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
+| 4 | unrolling, dual-core split, SIMD, diagonal fast path | next |
 | 5 | numerical verification against Qiskit, error study, benchmarks | not started; `host/bench/` exists |
 | 6 | QCL-style interpreter | not requested |
 
-Do not start a phase before the previous one's tests pass on the host. One git commit per
-closed phase. Anything that cannot be tested on the host is marked unverified in its commit
-message.
+**The work order is now 2, 4, 5, 3.** Development continues on the host and the ESP32-P4 port
+comes after the kernel and the error study, not before them. The phase *numbers* are left
+alone on purpose: a few dozen comments through the sources say "phase 4" or "phase 5" about
+specific lines, and renumbering would turn every one of them into a small lie.
+
+What that costs, stated up front so it is not discovered later: phase 4's dual-core split and
+its 128-bit SIMD are target-shaped work, and on the host they can only be prototyped behind
+`qsim_platform.h` and against a compiler that is not the target's. The parts that do carry
+over unchanged are the loop restructuring, the diagonal and permutation fast paths, and the
+verification harness that keeps them honest - which is most of the risk. Phase 5's error
+study is entirely host work, since it is the float build compared against the double one.
+
+Do not start a phase before the previous one in the work order has its tests passing on the
+host. One git commit per closed phase. Anything that cannot be tested on the host is marked
+unverified in its commit message.
 
 ## Memory budget (target, not yet measured)
 

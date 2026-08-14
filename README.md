@@ -34,7 +34,8 @@ Measured accuracy: worst deviation from an independent dense reference is 1.19e-
 precision, the norm drifts 1.97e-06 over 1000 random gates, and every built-in gate agrees
 with its qelib1.inc definition to 8.94e-08.
 
-Next: the ESP-IDF port. Nothing has been built for or run on hardware yet.
+Next: the gate kernel (phase 4), then the single-precision error study (phase 5). The ESP-IDF
+port comes after both. Nothing has been built for or run on hardware yet.
 
 ## Running a circuit
 
