@@ -20,7 +20,7 @@ verified on the host.
   a classical register. A circuit is parsed once into a flat instruction list and can then be
   run any number of times.
 
-39 test executables pass in both the single- and double-precision configurations, clean under
+41 test executables pass in both the single- and double-precision configurations, clean under
 AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 28 of 31
 injected defects; the three survivors are documented in [CLAUDE.md](CLAUDE.md).
 
@@ -55,6 +55,29 @@ qasm_run(prog, s, clbits, sizeof clbits);   /* clbits hold the measured values *
 
 Example circuits live in [circuits/](circuits): `bell.qasm`, `ghz3.qasm`, `qft3.qasm`,
 `teleport.qasm` for measurement and conditionals, and `shor15.qasm`.
+
+## Speed
+
+`./build/qsim_bench` sweeps the kernel by register size, sweeps Shor by counting-register
+width, and times whole circuits. On one core of an Apple M-series host, in single precision:
+
+| qubits | amplitudes | state | `h q[0]` | `h q[n-1]` |
+|---|---|---|---|---|
+| 16 | 65,536 | 0.5 MiB | 0.046 ms | 0.011 ms |
+| 20 | 1,048,576 | 8 MiB | 0.734 ms | 0.199 ms |
+| 22 | 4,194,304 | 32 MiB | 2.945 ms | 0.829 ms |
+
+Both columns are the same gate; the difference is the target qubit. With target 0 the inner
+loop runs a single iteration per pair and the cost is loop overhead, which is the first thing
+phase 4 goes after.
+
+Shor with the counting register widened, every controlled `U^(2^j)` written out literally:
+18 qubits and 114,822 instructions take 47 ms to parse and 17 s to run, and the measured
+phases are still exactly on the multiples of `2^n/4` that a period of 4 demands. Whole
+8-qubit circuits run at about 52,000 per second.
+
+These are host numbers on hardware that is not the point of the project; the ESP32-P4 figures
+arrive with phase 3.
 
 ## Quick start
 

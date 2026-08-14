@@ -35,6 +35,25 @@ Run one suite: `ctest --test-dir build -R test_rng --output-on-failure`.
 Verified on macOS/arm64 (Apple clang 21). Linux/x86-64 is a supported target of the same
 build but has not been exercised yet.
 
+### Benchmarks
+
+```sh
+./build/qsim_bench                  # kernel sweep, Shor sweep, whole-circuit rate
+./build/qsim_bench --shor-max 14    # 18 qubits, 115k gates, about 20 s
+./build/qsim_bench_f64              # the same in double, for the phase 5 comparison
+```
+
+Phase 5 owns benchmarking; the harness is in `host/bench/` from phase 2 so that phase 3 can
+point it at the target rather than invent it under time pressure. It is built by default and
+only its `--quick` mode runs under ctest, because the full sweep allocates 32 MB and takes
+tens of seconds.
+
+It checks as well as measures: every Shor outcome must be a multiple of `2^n/4`, so a size
+that had lost the phase would report a wrong answer rather than a fast one. The two `h`
+columns are the same gate on a low and a high target qubit, and the ratio between them - about
+3.5x on the host, in favour of the high one - is the low-target-qubit penalty phase 4 exists
+to remove.
+
 ### Mutation testing
 
 ```sh
@@ -264,10 +283,10 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 39 tests green, 28/31 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 41 tests green, 28/31 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | not started |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | not started |
-| 5 | numerical verification against Qiskit, error study, benchmarks | not started |
+| 5 | numerical verification against Qiskit, error study, benchmarks | not started; `host/bench/` exists |
 | 6 | QCL-style interpreter | not requested |
 
 Do not start a phase before the previous one's tests pass on the host. One git commit per

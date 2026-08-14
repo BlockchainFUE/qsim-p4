@@ -194,6 +194,35 @@ foreach(exe test_qasm_circuits test_qasm_circuits_f64 test_shor test_shor_f64)
                                PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
 endforeach()
 
+# ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
+#
+# Phase 5 owns benchmarking; the harness lives here from phase 2 so that phase 3
+# can point it at the target instead of inventing it under time pressure. Built
+# by default, so it cannot rot, but only its --quick mode runs under ctest: the
+# full sweep allocates 32 MB and takes tens of seconds, which does not belong in
+# a loop developers run after every edit.
+#
+#   ./build/qsim_bench                 the full sweep
+#   ./build/qsim_bench --shor-max 14   18 qubits, 115k gates, about 20 s
+#   ./build/qsim_bench_f64             the same in double, for phase 5
+
+function(qsim_add_bench target lib)
+    add_executable(${target} bench/qsim_bench.c)
+    target_link_libraries(${target} PRIVATE ${lib})
+    target_compile_options(${target} PRIVATE ${QSIM_TEST_WARNINGS})
+endfunction()
+
+qsim_add_bench(qsim_bench qasm_parser)
+qsim_add_bench(qsim_bench_f64 qasm_parser_f64)
+
+# The benchmark checks its own results - every Shor outcome must be a multiple
+# of 2^n/4 - so the quick mode doubles as a test that the harness still measures
+# something correct.
+add_test(NAME bench_smoke COMMAND qsim_bench --quick)
+add_test(NAME bench_smoke_f64 COMMAND qsim_bench_f64 --quick)
+
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.
 find_program(QSIM_BASH bash REQUIRED)
