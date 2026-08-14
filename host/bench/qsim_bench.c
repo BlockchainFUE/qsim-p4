@@ -157,6 +157,119 @@ static void bench_kernel(const options *opt)
            "  is not a memory figure.\n");
 }
 
+/* -- 1b. cost per gate, by what the gate actually does ---------------------- */
+
+/*
+ * The same register, one size, every gate the kernel offers. Phase 1 runs all of
+ * them through the same 2x2 butterfly, so a Z costs exactly what a U does even
+ * though it only flips a sign, and a CX pays sixteen multiplications to exchange
+ * two numbers. This table is where phase 4's specialisations have to show up:
+ * the arithmetic they save, and - for the gates whose matrix has a 1 in the
+ * top-left corner - the half or three quarters of the vector they need not touch
+ * at all.
+ *
+ * Each gate is timed on low qubits and on high ones, because the stride, not the
+ * gate, is what decides how the loop behaves.
+ */
+
+typedef void (*gate_case_fn)(qsim_state *s, unsigned a, unsigned b);
+
+static void g_h(qsim_state *s, unsigned a, unsigned b) { (void)b; qsim_h(s, a); }
+static void g_u(qsim_state *s, unsigned a, unsigned b)
+{
+    (void)b;
+    qsim_u(s, a, QS_C(0.83), QS_C(1.17), QS_C(-0.41));
+}
+static void g_z(qsim_state *s, unsigned a, unsigned b) { (void)b; qsim_z(s, a); }
+static void g_t(qsim_state *s, unsigned a, unsigned b) { (void)b; qsim_t(s, a); }
+static void g_rz(qsim_state *s, unsigned a, unsigned b)
+{
+    (void)b;
+    qsim_rz(s, a, QS_C(0.83));
+}
+static void g_x(qsim_state *s, unsigned a, unsigned b) { (void)b; qsim_x(s, a); }
+static void g_y(qsim_state *s, unsigned a, unsigned b) { (void)b; qsim_y(s, a); }
+static void g_cx(qsim_state *s, unsigned a, unsigned b) { qsim_cx(s, a, b); }
+static void g_cz(qsim_state *s, unsigned a, unsigned b) { qsim_cz(s, a, b); }
+static void g_cp(qsim_state *s, unsigned a, unsigned b)
+{
+    qsim_cp(s, a, b, QS_C(0.83));
+}
+static void g_swap(qsim_state *s, unsigned a, unsigned b) { qsim_swap(s, a, b); }
+
+static const struct {
+    const char *name;
+    const char *what;
+    gate_case_fn fn;
+    unsigned arity;
+} GATE_CASES[] = {
+    {"h",    "general",              g_h,    1u},
+    {"u",    "general",              g_u,    1u},
+    {"z",    "diagonal, m00 = 1",    g_z,    1u},
+    {"t",    "diagonal, m00 = 1",    g_t,    1u},
+    {"rz",   "diagonal",             g_rz,   1u},
+    {"x",    "exchange",             g_x,    1u},
+    {"y",    "antidiagonal",         g_y,    1u},
+    {"cx",   "exchange, controlled", g_cx,   2u},
+    {"cz",   "diagonal, controlled", g_cz,   2u},
+    {"cp",   "diagonal, controlled", g_cp,   2u},
+    {"swap", "permutation",          g_swap, 2u}
+};
+
+#define N_GATE_CASES (sizeof GATE_CASES / sizeof GATE_CASES[0])
+
+static double time_case(qsim_state *s, gate_case_fn fn, unsigned a, unsigned b,
+                        unsigned reps)
+{
+    double best = 0.0;
+
+    fn(s, a, b);
+
+    for (unsigned round = 0; round < 3u; ++round) {
+        const uint64_t t0 = qsim_plat_now_us();
+        for (unsigned i = 0; i < reps; ++i) {
+            fn(s, a, b);
+        }
+        const double us = best_us(qsim_plat_now_us() - t0, reps);
+        if (round == 0u || us < best) {
+            best = us;
+        }
+    }
+    return best;
+}
+
+static void bench_gate_classes(const options *opt)
+{
+    const unsigned n = opt->kernel_max;
+
+    qsim_state *s = qsim_alloc(n, QSIM_MEM_AUTO);
+    if (s == NULL) {
+        printf("\n  %u-qubit register would not allocate\n", n);
+        return;
+    }
+
+    const uint64_t dim = qsim_dim(s);
+    const unsigned reps = reps_for(dim);
+
+    printf("\n-- cost per gate at %u qubits, in ns per amplitude -----------\n\n",
+           n);
+    printf("  gate  what                    low qubits  high qubits\n");
+
+    for (size_t i = 0; i < N_GATE_CASES; ++i) {
+        const unsigned hi_a = GATE_CASES[i].arity == 1u ? n - 1u : n - 2u;
+        const unsigned hi_b = n - 1u;
+
+        const double lo = time_case(s, GATE_CASES[i].fn, 0u, 1u, reps);
+        const double hi = time_case(s, GATE_CASES[i].fn, hi_a, hi_b, reps);
+
+        printf("  %-5s %-22s %9.3f %12.3f\n", GATE_CASES[i].name,
+               GATE_CASES[i].what, lo * 1000.0 / (double)dim,
+               hi * 1000.0 / (double)dim);
+    }
+
+    qsim_free(s);
+}
+
 /* -- 2. Shor sweep --------------------------------------------------------- */
 
 /*
@@ -447,6 +560,7 @@ int main(int argc, char **argv)
     }
 
     bench_kernel(&opt);
+    bench_gate_classes(&opt);
 
     /* The correctness checks make this a test as well as a measurement: a
      * benchmark that got the wrong answer quickly would be worse than useless. */
