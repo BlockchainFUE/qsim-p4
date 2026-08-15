@@ -53,6 +53,13 @@ and no probability by more than 1e-07.
 So single precision is not what limits this simulator; time is. That is worth knowing before
 committing to a chip whose FPU has no alternative.
 
+The results are also checked against Qiskit, with both simulators reading the same OpenQASM
+file rather than two transcriptions of one circuit. `circuits/gate_zoo.qasm` - every supported
+gate, in both operand orders - agrees to 2.3e-07 once the unobservable global phase is divided
+out, and the phase itself comes out at exactly the value predicted by the one documented
+disagreement: qelib1 defines `rz(phi)` as `u1(phi)` and Qiskit's loader does not, so they
+differ by `exp(-i*phi/2)`.
+
 The exception is sampling. Individual outcomes are not reproducible between the two builds -
 86% of draws differ at 20 qubits - because a drift of 4e-06 in a cumulative sum over a million
 probabilities moves the boundary between adjacent basis states by about four of them. The
@@ -64,9 +71,9 @@ divided between. On this host that is worth 2.4x at best and nothing at all on r
 small or too large - the kernel is bound by memory bandwidth, not arithmetic, which is a
 result worth having before the port rather than after it.
 
-Next: the ESP-IDF port. What is left before it is SIMD, which needs the target's instruction
-set to be worth writing, and the comparison against Qiskit, which needs a machine with Qiskit
-installed. Nothing has been built for or run on hardware yet.
+Next: the ESP-IDF port. The only thing left before it is SIMD, which needs the target's
+instruction set in front of it to be worth writing. Nothing has been built for or run on
+hardware yet.
 
 ## Running a circuit
 

@@ -384,14 +384,38 @@ compensation in the sampling sweep was recorded as untestable; it is now defende
 `tools/error_study.sh --check`, which measures the mean displacement at 19 qubits, where
 removing the compensation moves it from 1.8 basis states to 10.1.
 
-### Against Qiskit: not done
+### Against Qiskit
 
-The other half of this phase needs Qiskit, and this machine has neither it nor numpy. What is
-ready for it: the reference dump is plain doubles behind a short header, so a Python script
-that writes the same format makes `error_study --compare` work unchanged. The one thing that
-comparison must get right is stated in "Qubit ordering" above, and the second is the `rz`
-mapping in the OpenQASM notes - Qiskit's loader and qelib1's text disagree about it by a global
-phase, which an amplitude-by-amplitude comparison sees and a probability comparison does not.
+```sh
+python3 -m venv .venv && .venv/bin/pip install qiskit   # once
+tools/qiskit_compare.sh
+```
+
+Both simulators are handed **the same OpenQASM file**, which is the point: a comparison
+written by transcribing one circuit into two languages mostly tests the transcription, and
+passes for the wrong reasons. `tools/qiskit_reference.py` writes Qiskit's state vector in the
+same dump format the double build writes, and `error_study --qasm ... --compare` reports the
+difference. It runs under ctest and reports 77 - a skip - where Qiskit is not installed.
+
+| circuit | qubits | gates | L2 | after aligning the phase | direction |
+|---|---|---|---|---|---|
+| ghz3.qasm | 3 | 3 | 1.7e-08 | 1.7e-08 | 0 |
+| qft3.qasm | 3 | 9 | 1.2e-07 | 1.1e-07 | 5.6e-16 |
+| gate_zoo.qasm | 4 | 37 | **2.0e-01** | **2.3e-07** | 1.9e-14 |
+| generated, 400 gates | 6 | 406 | 1.4e-06 | 1.3e-06 | 4.9e-13 |
+
+`circuits/gate_zoo.qasm` uses every gate the parser supports, in both operand orders, and it
+is the row that matters twice over. It agrees to single-precision rounding - so each qelib1
+name is mapped onto the kernel Qiskit maps it onto - **and it confirms the one disagreement
+this file predicted before Qiskit was ever installed**: a raw distance of 0.2 and a global
+phase of exactly -0.205000. The circuit contains one `rz(-0.41)`, qelib1 defines `rz(phi)` as
+`u1(phi)`, Qiskit's loader maps it to RZGate, and the two differ by `exp(-i*phi/2)`, which is
+0.205 radians. Predicted, then measured to six decimals.
+
+That is why the comparison reports the distance both raw and phase-aligned: a global phase is
+unobservable, two simulators may legitimately disagree about it, and a check that could not
+tell the two apart would either fail for no reason or hide a real mapping mistake behind a
+tolerance wide enough to swallow it.
 
 ## How the kernel is verified
 
@@ -504,10 +528,10 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 46 tests green, 38/41 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 47 tests green, 38/41 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths and the multi-core split done**; SIMD waits for the target |
-| 5 | numerical verification against Qiskit, error study, benchmarks | **error study and benchmarks done**; the Qiskit comparison needs a machine with Qiskit on it |
+| 5 | numerical verification against Qiskit, error study, benchmarks | **done** |
 | 6 | QCL-style interpreter | not requested |
 
 **The work order is now 2, 4, 5, 3.** Development continues on the host and the ESP32-P4 port

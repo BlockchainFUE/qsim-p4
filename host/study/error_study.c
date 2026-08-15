@@ -39,6 +39,11 @@
  *                         square of the L2 distance while it is small
  *   norm defect           | ||psi_float|| - 1 |, the only one of these a user
  *                         can compute without a reference
+ *   phase-aligned L2      the same distance after dividing out the best-fit
+ *                         global phase. A global phase is unobservable, and two
+ *                         simulators can legitimately disagree about it - ours
+ *                         and Qiskit do, over rz - so a comparison that does not
+ *                         separate it reports a difference that is not one
  *   direction error       the infidelity again, but with both states normalised
  *                         first. This is the one that separates a state that has
  *                         drifted from one that has merely shrunk: the second is
@@ -60,6 +65,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "qasm.h"
 #include "qsim.h"
 #include "qsim_platform.h"
 #include "qsim_rng.h"
@@ -338,6 +344,81 @@ static void build_shor(qsim_state *s)
     }
 }
 
+/*
+ * A circuit from a file, run through the real parser rather than rebuilt here.
+ * That is the point of it for the Qiskit comparison: both simulators are handed
+ * the same text, so a disagreement is about the gates and not about two people
+ * transcribing the same circuit into two languages.
+ */
+static qsim_state *run_qasm_file(const char *path, unsigned *n_qubits)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        fprintf(stderr, "error_study: cannot open %s\n", path);
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        (void)fclose(f);
+        return NULL;
+    }
+    const long size = ftell(f);
+    rewind(f);
+    if (size < 0) {
+        (void)fclose(f);
+        return NULL;
+    }
+
+    char *text = malloc((size_t)size + 1u);
+    if (text == NULL) {
+        (void)fclose(f);
+        return NULL;
+    }
+    const size_t len = fread(text, 1u, (size_t)size, f);
+    (void)fclose(f);
+
+    qasm_error err;
+    memset(&err, 0, sizeof err);
+    qasm_program *p = qasm_parse(text, len, &err);
+    free(text);
+
+    if (p == NULL) {
+        fprintf(stderr, "error_study: %s:%d:%d: %s\n", path, err.line, err.column,
+                err.message);
+        return NULL;
+    }
+
+    /* A state-vector comparison is only defined for a unitary circuit. */
+    for (size_t i = 0; i < qasm_n_inst(p); ++i) {
+        const uint8_t op = qasm_inst_list(p)[i].op;
+        if (op == (uint8_t)QASM_OP_MEASURE || op == (uint8_t)QASM_OP_RESET) {
+            fprintf(stderr,
+                    "error_study: %s contains %s, and a state vector is only "
+                    "defined for a circuit without one\n",
+                    path, qasm_op_name((qasm_op)op));
+            qasm_free(p);
+            return NULL;
+        }
+    }
+
+    qsim_state *s = qsim_alloc(qasm_n_qubits(p), QSIM_MEM_AUTO);
+    if (s == NULL) {
+        qasm_free(p);
+        return NULL;
+    }
+    qsim_set_workers(s, 1u);
+
+    if (qasm_run(p, s, NULL, 0u) != QASM_OK) {
+        fprintf(stderr, "error_study: %s did not run\n", path);
+        qsim_free(s);
+        qasm_free(p);
+        return NULL;
+    }
+
+    *n_qubits = qasm_n_qubits(p);
+    qasm_free(p);
+    return s;
+}
+
 static void build_circuit(qsim_state *s, circuit_kind kind, unsigned depth,
                           uint64_t seed)
 {
@@ -372,6 +453,8 @@ static double pairwise(const double *v, uint64_t n)
 typedef struct {
     double max_amplitude;
     double l2;
+    double phase_l2;
+    double global_phase;
     double infidelity;
     double direction;
     double norm_defect;
@@ -422,6 +505,22 @@ static metrics compare_states(const qsim_state *got, const double *ref_re,
         scratch[i] = ref_re[i] * (double)g_im[i] - ref_im[i] * (double)g_re[i];
     }
     const double ov_im = pairwise(scratch, dim);
+
+    /* The best-fit global phase between the two states, and the distance that
+     * remains once it is removed. */
+    m.global_phase = atan2(ov_im, ov_re);
+    {
+        const double c = cos(-m.global_phase), sn = sin(-m.global_phase);
+        for (uint64_t i = 0; i < dim; ++i) {
+            const double gr = (double)g_re[i], gi = (double)g_im[i];
+            const double rr = gr * c - gi * sn;
+            const double ri = gr * sn + gi * c;
+            const double d_re = rr - ref_re[i];
+            const double d_im = ri - ref_im[i];
+            scratch[i] = d_re * d_re + d_im * d_im;
+        }
+        m.phase_l2 = sqrt(pairwise(scratch, dim));
+    }
 
     const double fidelity = ov_re * ov_re + ov_im * ov_im;
     m.infidelity = fidelity >= 1.0 ? 0.0 : 1.0 - fidelity;
@@ -546,8 +645,8 @@ static int sample_compare(const char *path, qsim_state *s, unsigned shots,
 
 static void usage(void)
 {
-    printf("usage: error_study --circuit ghz|random|qft|shor --qubits N "
-           "[--depth D] [--seed S]\n"
+    printf("usage: error_study (--circuit ghz|random|qft|shor --qubits N "
+           "[--depth D] [--seed S] | --qasm FILE)\n"
            "                   [--shots N] (--write FILE | --compare FILE)\n"
            "\n"
            "The double build writes a reference, the float build compares "
@@ -575,6 +674,7 @@ int main(int argc, char **argv)
     unsigned seed = 1u;
     const char *write_path = NULL;
     const char *compare_path = NULL;
+    const char *qasm_path = NULL;
     unsigned shots = 0u;
 
     for (int i = 1; i < argc; ++i) {
@@ -602,6 +702,8 @@ int main(int argc, char **argv)
                 usage();
                 return 2;
             }
+        } else if (has_next && strcmp(a, "--qasm") == 0) {
+            qasm_path = argv[++i];
         } else if (has_next && strcmp(a, "--shots") == 0) {
             if (!parse_uint(argv[++i], &shots)) {
                 usage();
@@ -622,19 +724,31 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    qsim_state *s = qsim_alloc(n_qubits, QSIM_MEM_AUTO);
-    if (s == NULL) {
-        fprintf(stderr, "error_study: cannot allocate %u qubits\n", n_qubits);
-        return 1;
+    qsim_state *s = NULL;
+    double seconds = 0.0;
+
+    if (qasm_path != NULL) {
+        const uint64_t t0 = qsim_plat_now_us();
+        s = run_qasm_file(qasm_path, &n_qubits);
+        seconds = (double)(qsim_plat_now_us() - t0) / 1e6;
+        if (s == NULL) {
+            return 1;
+        }
+    } else {
+        s = qsim_alloc(n_qubits, QSIM_MEM_AUTO);
+        if (s == NULL) {
+            fprintf(stderr, "error_study: cannot allocate %u qubits\n", n_qubits);
+            return 1;
+        }
+
+        /* Serial on purpose: the split is bit-exact, but a study of rounding
+         * should not have to rely on that being true to be believed. */
+        qsim_set_workers(s, 1u);
+
+        const uint64_t t0 = qsim_plat_now_us();
+        build_circuit(s, kind, depth, seed);
+        seconds = (double)(qsim_plat_now_us() - t0) / 1e6;
     }
-
-    /* Serial on purpose: the split is bit-exact, but a study of rounding should
-     * not have to rely on that being true to be believed. */
-    qsim_set_workers(s, 1u);
-
-    const uint64_t t0 = qsim_plat_now_us();
-    build_circuit(s, kind, depth, seed);
-    const double seconds = (double)(qsim_plat_now_us() - t0) / 1e6;
 
     if (write_path != NULL) {
         const int ok = shots != 0u ? sample_write(write_path, s, shots)
@@ -684,12 +798,22 @@ int main(int argc, char **argv)
 
     /* One line, fixed fields, so a shell script can assemble the table without
      * parsing prose. */
+    /* In --qasm mode the circuit is the file, so say so rather than printing a
+     * label that describes a circuit nobody asked for. */
+    const char *label = circuit_name(kind);
+    if (qasm_path != NULL) {
+        const char *slash = strrchr(qasm_path, '/');
+        label = slash != NULL ? slash + 1 : qasm_path;
+    }
+
     printf("circuit=%s qubits=%u depth=%u seed=%u real=%s "
-           "max_amp=%.3e l2=%.3e infidelity=%.3e direction=%.3e "
+           "max_amp=%.3e l2=%.3e phase_l2=%.3e phase=%.6f infidelity=%.3e "
+           "direction=%.3e "
            "norm_defect=%.3e max_prob=%.3e tvd=%.3e seconds=%.3f\n",
-           circuit_name(kind), n_qubits, depth, seed, QS_REAL_NAME,
-           m.max_amplitude, m.l2, m.infidelity, m.direction, m.norm_defect,
-           m.max_probability, m.total_variation, seconds);
+           label, n_qubits, depth, seed, QS_REAL_NAME,
+           m.max_amplitude, m.l2, m.phase_l2, m.global_phase, m.infidelity,
+           m.direction, m.norm_defect, m.max_probability, m.total_variation,
+           seconds);
 
     free(scratch);
     free(ref_re);

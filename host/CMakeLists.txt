@@ -253,8 +253,11 @@ function(qsim_add_study target lib)
     target_include_directories(${target} PRIVATE "${QSIM_CORE_DIR}/include")
 endfunction()
 
-qsim_add_study(error_study qsim_core)
-qsim_add_study(error_study_f64 qsim_core_f64)
+# Linked against the parser, not just the core: --qasm runs a circuit file
+# through the real parser, which is what makes the Qiskit comparison a
+# comparison of the same text rather than of two transcriptions of it.
+qsim_add_study(error_study qasm_parser)
+qsim_add_study(error_study_f64 qasm_parser_f64)
 
 # ---------------------------------------------------------------------------
 # Benchmarks
@@ -293,6 +296,14 @@ find_program(QSIM_BASH bash REQUIRED)
 add_test(NAME error_study_check
          COMMAND "${QSIM_BASH}" "${QSIM_ROOT}/tools/error_study.sh" --check
                  "${CMAKE_CURRENT_BINARY_DIR}")
+
+# The other half of phase 5: the same OpenQASM text through this simulator and
+# through Qiskit. It reports 77 when Qiskit is not installed, which ctest reads
+# as a skip, so a fresh clone is not required to have a Python environment.
+add_test(NAME qiskit_compare
+         COMMAND "${QSIM_BASH}" "${QSIM_ROOT}/tools/qiskit_compare.sh"
+                 "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(qiskit_compare PROPERTIES SKIP_RETURN_CODE 77)
 
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.
