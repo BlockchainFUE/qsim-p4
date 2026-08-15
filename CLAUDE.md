@@ -10,6 +10,12 @@ performance is not the goal; honest numbers are.
 Everything written to the repository is in **English**: identifiers, comments, doc comments,
 README, this file, commit messages, log strings. Conversation with the author is in Spanish.
 
+One deliberate exception, and it is confined to `docs/`:
+`docs/forging-a-signature.es.md` is a Spanish translation of the English document beside it,
+because that pair exists to be handed to an audience rather than to be maintained as source.
+The English one is the transcript and the Spanish one says so in its first line. Nothing in
+`components/`, `host/` or `tools/` is exempt.
+
 ## Build and test
 
 ### Host (primary development loop)
@@ -810,6 +816,11 @@ actually falls over on stage.
 | `break_rsa` | N = 15, via `circuits/shor15.qasm` | 8 | 2 KB |
 | `break_key` | a real 8-bit RSA key in PKCS#1 PEM, message typed in | 12 | 32 KB |
 | `break_ecc` | a 6-bit key on an Edwards curve, then forges a signature | 18 | 2 MB |
+
+A run of `break_ecc --explain` is checked in as `docs/forging-a-signature.en.md`, with a
+Spanish translation beside it, so the text can be read and argued with without building
+anything. Both say in their first lines exactly what was edited: markdown formatting, and the
+removal of the `written to ...` progress lines.
 
 ### `--explain`
 

@@ -551,7 +551,7 @@ int main(int argc, char **argv)
         "survives is not the answer. It is a pattern, and the answer is read "
         "off the spacing of that pattern by ordinary arithmetic afterwards.\n\n"
         "So the run below measures a pair of numbers. They are not the key. "
-        "They stand in a fixed relation to it, and one division recovers it.\n");
+        "They stand in a fixed relation to it, and one division recovers it.\n\n");
 
     printf("  %u qubits: %u counting in two registers, %u holding a point.\n",
            2u * m + w, 2u * m, w);
@@ -613,7 +613,7 @@ int main(int argc, char **argv)
 
     say("The private key has been rebuilt from public information alone. Here "
         "is the file again, reconstructed - not recovered from a backup, not "
-        "extracted from a device, but derived:\n");
+        "extracted from a device, but derived:\n\n");
     if (explaining()) {
         printf("    recovered.pem\n");
         write_key_pem(stdout, "      ", found, public_key, 1);
@@ -704,7 +704,7 @@ int main(int argc, char **argv)
     printf("  today's, and the fix is known - the signature scheme is a swap,\n");
     printf("  not a redesign. What does not help is panic, and what does not\n");
     printf("  help either is pretending a 6-bit key falling over in two seconds\n");
-    printf("  means anything about a 253-bit one.\n\n");
+    printf("  means anything about a 253-bit one.\n");
 
     note("The honest version of the timeline",
          "Nobody can give a date, and anybody who gives one confidently is "
