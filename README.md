@@ -20,9 +20,10 @@ the specialised gate kernels all work and are verified on the host.
   a classical register. A circuit is parsed once into a flat instruction list and can then be
   run any number of times.
 
-45 test executables pass in both the single- and double-precision configurations, clean under
-AddressSanitizer and UndefinedBehaviorSanitizer. `tools/mutation_test.sh` kills 37 of 41
-injected defects; the four survivors are documented in [CLAUDE.md](CLAUDE.md).
+46 test executables pass in both the single- and double-precision configurations, clean under
+AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. `tools/mutation_test.sh`
+kills 38 of 41 injected defects; the three survivors are documented in
+[CLAUDE.md](CLAUDE.md).
 
 The largest thing it runs so far is Shor's algorithm factoring 15
 ([circuits/shor15.qasm](circuits/shor15.qasm), 8 qubits): phase estimation over
@@ -30,17 +31,42 @@ The largest thing it runs so far is Shor's algorithm factoring 15
 of the four exact phases, and half of them yield 15 = 3 x 5 - the other half are the
 algorithm's own failure modes.
 
-Measured accuracy: worst deviation from an independent dense reference is 1.19e-07 in single
-precision, the norm drifts 1.97e-06 over 1000 random gates, and every built-in gate agrees
-with its qelib1.inc definition to 8.94e-08.
+## Accuracy
+
+`tools/error_study.sh` runs the same kernel compiled as float and as double - same code, same
+gate order, same random decisions - and reports the difference. At 16 qubits after 1000 random
+gates:
+
+| | |
+|---|---|
+| infidelity against the double state | 6.6e-06 |
+| **infidelity after normalising both** | **2.0e-12** |
+| norm defect | 3.3e-06 |
+| worst probability error | 1.2e-09 |
+
+The float state has shrunk rather than turned: almost the entire error is a coherent loss of
+norm, which a single renormalisation would recover, and the direction of the state - which is
+all the physics - survives to twelve decimal places. The error grows linearly with depth past
+a thousand gates and not at all with register width. At 100,000 gates the norm is off by 4e-04
+and no probability by more than 1e-07.
+
+So single precision is not what limits this simulator; time is. That is worth knowing before
+committing to a chip whose FPU has no alternative.
+
+The exception is sampling. Individual outcomes are not reproducible between the two builds -
+86% of draws differ at 20 qubits - because a drift of 4e-06 in a cumulative sum over a million
+probabilities moves the boundary between adjacent basis states by about four of them. The
+draws land in neighbouring bins; the distribution is unchanged. Compare distributions across
+precisions, never shot sequences.
 
 Gates also split across cores, with bit-identical results however many workers they are
 divided between. On this host that is worth 2.4x at best and nothing at all on registers too
 small or too large - the kernel is bound by memory bandwidth, not arithmetic, which is a
 result worth having before the port rather than after it.
 
-Next: SIMD, which waits for the target, and the single-precision error study (phase 5). The
-ESP-IDF port comes after both. Nothing has been built for or run on hardware yet.
+Next: the ESP-IDF port. What is left before it is SIMD, which needs the target's instruction
+set to be worth writing, and the comparison against Qiskit, which needs a machine with Qiskit
+installed. Nothing has been built for or run on hardware yet.
 
 ## Running a circuit
 

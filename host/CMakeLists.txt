@@ -236,6 +236,27 @@ foreach(exe test_qasm_circuits test_qasm_circuits_f64 test_shor test_shor_f64)
 endforeach()
 
 # ---------------------------------------------------------------------------
+# Error study
+# ---------------------------------------------------------------------------
+#
+# Phase 5. One binary per precision, because both cores export the same symbols
+# and cannot be linked into one program: the double build writes a reference
+# state and the float build reports what it cost to be float.
+#
+#   tools/error_study.sh              the sweep
+#   tools/error_study.sh --check      the fast subset, run as a test
+
+function(qsim_add_study target lib)
+    add_executable(${target} study/error_study.c)
+    target_link_libraries(${target} PRIVATE ${lib})
+    target_compile_options(${target} PRIVATE ${QSIM_TEST_WARNINGS})
+    target_include_directories(${target} PRIVATE "${QSIM_CORE_DIR}/include")
+endfunction()
+
+qsim_add_study(error_study qsim_core)
+qsim_add_study(error_study_f64 qsim_core_f64)
+
+# ---------------------------------------------------------------------------
 # Benchmarks
 # ---------------------------------------------------------------------------
 #
@@ -264,9 +285,17 @@ qsim_add_bench(qsim_bench_f64 qasm_parser_f64)
 add_test(NAME bench_smoke COMMAND qsim_bench --quick)
 add_test(NAME bench_smoke_f64 COMMAND qsim_bench_f64 --quick)
 
+# The phase 5 error study, in its fast form. It is a test and not only a report
+# because the bounds catch a kernel change that costs an order of magnitude of
+# accuracy - and because its sampling bound is the only thing in the suite that
+# can see the Kahan compensation in qsim_measure.c.
+find_program(QSIM_BASH bash REQUIRED)
+add_test(NAME error_study_check
+         COMMAND "${QSIM_BASH}" "${QSIM_ROOT}/tools/error_study.sh" --check
+                 "${CMAKE_CURRENT_BINARY_DIR}")
+
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.
-find_program(QSIM_BASH bash REQUIRED)
 set(QSIM_LINT "${QSIM_ROOT}/tools/lint_no_double.sh")
 
 add_test(NAME lint_no_double

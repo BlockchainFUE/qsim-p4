@@ -55,6 +55,18 @@ columns are the same gate on a low and a high target qubit; that ratio was 3.5x 
 phase 4 specialisations and is about 1.1x now. The `_ref` rows run the frozen phase 1 kernel
 from the same binary, which is the only fair way to state what the specialisations bought.
 
+### The error study
+
+```sh
+tools/error_study.sh              # the sweep, about a minute
+tools/error_study.sh --check      # the fast subset, run as a ctest test
+```
+
+Drives `error_study` and `error_study_f64` in pairs: the double build writes a reference state
+and the float build reports what it cost to be float. They cannot be one program, because both
+cores export the same symbols. The dump is always written as doubles, so the format can also
+hold a reference produced by something else - which is what the Qiskit comparison will need.
+
 ### Mutation testing
 
 ```sh
@@ -290,6 +302,97 @@ to 0.278**. Phase 1 was faster there by accident. `mat_u` writes an exact zero i
 imaginary part, and with the whole chain inlined into `qsim_u` the compiler folded it; behind
 the classifier it cannot. The same gate is 2.1x faster on low qubits, which is the trade.
 
+## What single precision costs
+
+The kernel is written once and compiled twice, so the double build is not a model of the float
+one: same code, same gate order, same random decisions - the generator yields 24 mantissa bits
+in both configurations precisely so that both builds take the same turns - with one thing
+changed. Whatever the two disagree about is what single precision costs, and nothing else.
+The float build is also handed the nearest float to each angle, so the cost of *specifying*
+the circuit is included rather than assumed away.
+
+### It is almost all norm, and hardly any physics
+
+The headline number, at 16 qubits after 1000 random gates:
+
+| | |
+|---|---|
+| L2 distance from the double state | 3.6e-06 |
+| infidelity | 6.6e-06 |
+| **infidelity after normalising both states** | **2.0e-12** |
+| norm defect | 3.3e-06 |
+| worst probability error over all basis states | 1.2e-09 |
+
+Those numbers say one thing: the float state has *shrunk*, not turned. L2, infidelity and norm
+defect are the same quantity three times over (infidelity is twice the norm defect while both
+are small), and once the length is divided out the two states agree to six more decimal places
+than the raw figures suggest. A single renormalisation recovers essentially all of it.
+
+That distinction is worth keeping in front of you, because the obvious metric is the
+misleading one: quoting an infidelity of 7e-06 for a 1000-gate circuit would understate this
+kernel by six orders of magnitude.
+
+### How it grows
+
+| depth, 16 qubits | norm defect | direction error | worst probability |
+|---|---|---|---|
+| 10 | 2.1e-07 | - | 9.2e-11 |
+| 100 | 4.3e-07 | - | 1.2e-09 |
+| 1,000 | 3.3e-06 | 2.0e-12 | 1.2e-09 |
+| 10,000 | 3.7e-05 | - | 1.3e-08 |
+| 100,000 | 3.6e-04 | - | 1.1e-07 |
+
+Linear in depth past a thousand gates, which is a coherent drift rather than a random walk -
+each gate's rounding pulls the same way. And **flat in register width**: at a fixed 1000 gates
+the L2 distance is 3.6e-06 whether the register is 8 qubits or 20, because the error per
+amplitude falls exactly as fast as the number of amplitudes rises. The worst *probability*
+error therefore improves with width, from 1.9e-07 at 8 qubits to 8.5e-11 at 20.
+
+Structured circuits sit below the random ones. GHZ, which is nothing but H and CX, bottoms out
+at 1.7e-08 with a direction error of 2.2e-16 - that is the floor, one ulp of the float
+1/sqrt(2), and it is where the arithmetic itself stops mattering. Shor factoring 15 lands at
+1.5e-08 in probability regardless of how many counting qubits are added.
+
+**The conclusion for this project is that single precision is not the limiting factor.** At
+100,000 gates the norm is off by 4e-04 and no probability by more than 1e-07, and the P4 will
+run out of time long before it runs out of precision - a 100,000-gate circuit at 20 qubits is
+minutes of work on the host and considerably more on the target.
+
+### Sampling is the exception
+
+Individual sampled outcomes are *not* reproducible between the two builds, and dramatically so:
+
+| circuit | qubits | draws that differ | mean displacement | worst |
+|---|---|---|---|---|
+| random, 1000 gates | 16 | 19% | 1.2 basis states | 5 |
+| random, 1000 gates | 20 | 86% | 4.0 | 19 |
+| qft | 16 | 0.6% | 5.8 | 129 |
+| shor | 16 | 0% | - | - |
+
+That looks alarming next to a probability error of 1e-09 until the mechanism is clear.
+Sampling walks a cumulative sum over 2^n probabilities, so an error of e in that sum moves the
+boundary between adjacent basis states by about e * 2^n places. At 20 qubits, a drift of 4e-06
+is four states wide - so most draws land in a neighbouring bin, and the *distribution* they
+come from is unchanged. The displacements above are all tiny fractions of the 2^n outcomes
+available, which is what says this is a boundary effect and not a different distribution.
+
+The practical rule: compare distributions across precisions, never shot sequences. Shor shows
+the benign case - its four outcomes are far from any boundary, so nothing moves at all.
+
+This is also, finally, the experiment phase 1 wrote down and could not run. The Kahan
+compensation in the sampling sweep was recorded as untestable; it is now defended by
+`tools/error_study.sh --check`, which measures the mean displacement at 19 qubits, where
+removing the compensation moves it from 1.8 basis states to 10.1.
+
+### Against Qiskit: not done
+
+The other half of this phase needs Qiskit, and this machine has neither it nor numpy. What is
+ready for it: the reference dump is plain doubles behind a short header, so a Python script
+that writes the same format makes `error_study --compare` work unchanged. The one thing that
+comparison must get right is stated in "Qubit ordering" above, and the second is the `rz`
+mapping in the OpenQASM notes - Qiskit's loader and qelib1's text disagree about it by a global
+phase, which an amplitude-by-amplitude comparison sees and a probability comparison does not.
+
 ## How the kernel is verified
 
 Four layers, deliberately different in kind, because they fail differently:
@@ -357,14 +460,13 @@ column and a message that names the actual mistake. Four suites, again different
 
 ### Known uncovered paths
 
-`tools/mutation_test.sh` kills 37 of 41 mutants. The four survivors are known, and each is a
+`tools/mutation_test.sh` kills 38 of 41 mutants. The three survivors are known, and each is a
 deliberate decision rather than an oversight:
 
 | Survivor | Why it survives | Plan |
 |---|---|---|
 | `<` becomes `<=` in the sampling sweep | only differs when a draw lands exactly on a cumulative boundary, a set of measure 2^-24 | none: no test can distinguish them, and the correct convention is documented at the line |
 | strays assigned to `dim-1` instead of the last supported index | the fallback after the sweep is unreachable with a normalised register | kept as defence in depth, documented as untested at the line |
-| Kahan compensation removed from the sampling sweep | drift is ~1e-5 at host-testable register sizes; detecting it statistically would need ~1e10 samples | phase 5: run one seed through the float and double builds at 16 to 20 qubits and compare outcome multisets |
 | the work slicer divides runs where it should divide blocks | genuinely equivalent: both decompositions cover every amplitude exactly once, so only the speed changes. It is kept as a reminder that this suite checks results and not performance - `qsim_bench` is what guards that choice | none |
 
 ## Approved deviations from the original brief
@@ -402,10 +504,10 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 45 tests green, 37/41 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 46 tests green, 38/41 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths and the multi-core split done**; SIMD waits for the target |
-| 5 | numerical verification against Qiskit, error study, benchmarks | not started; `host/bench/` exists |
+| 5 | numerical verification against Qiskit, error study, benchmarks | **error study and benchmarks done**; the Qiskit comparison needs a machine with Qiskit on it |
 | 6 | QCL-style interpreter | not requested |
 
 **The work order is now 2, 4, 5, 3.** Development continues on the host and the ESP32-P4 port

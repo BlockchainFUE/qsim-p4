@@ -382,16 +382,19 @@ mutate "KNOWN: strays land on dim-1" "$MEASURE" \
 "        slots[next++] = support;" \
 "        slots[next++] = (support & 0u) + dim - 1u;"
 
-mutate "KNOWN: Kahan compensation dropped" "$MEASURE" \
+# No longer a survivor: tools/error_study.sh --check runs the sampling
+# comparison at 19 qubits, where losing the compensation moves the mean draw by
+# 10 basis states instead of 1.8.
+mutate "Kahan compensation dropped" "$MEASURE" \
 "        comp = (t - cum) - y;" \
 "        comp = (t - cum) - y - (t - cum) + y;"
 
 echo
 echo "killed: $killed   survived: $survived   unusable: $broken"
-echo "(4 survivors are expected and documented in CLAUDE.md; more than that is a"
+echo "(3 survivors are expected and documented in CLAUDE.md; more than that is a"
 echo " regression in the test suite, not in the kernel)"
 
-if [ "$survived" -gt 4 ] || [ "$broken" -gt 0 ]; then
+if [ "$survived" -gt 3 ] || [ "$broken" -gt 0 ]; then
     exit 1
 fi
 exit 0
