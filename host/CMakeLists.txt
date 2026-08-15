@@ -35,6 +35,7 @@ set(QSIM_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 set(QSIM_CORE_DIR "${QSIM_ROOT}/components/qsim_core")
 set(QSIM_PLATFORM_DIR "${QSIM_ROOT}/components/qsim_platform")
 set(QASM_DIR "${QSIM_ROOT}/components/qasm_parser")
+set(QCL_DIR "${QSIM_ROOT}/components/qcl")
 
 # ---------------------------------------------------------------------------
 # Warning sets
@@ -156,6 +157,31 @@ qsim_define_qasm(qasm_parser qsim_core)
 qsim_define_qasm(qasm_parser_f64 qsim_core_f64)
 
 # ---------------------------------------------------------------------------
+# qcl, once per core configuration
+# ---------------------------------------------------------------------------
+#
+# Phase 6. Held to the same warnings and the same no-double lint as the kernel:
+# it computes in qs_real and is compiled twice for the same reason everything
+# else is.
+
+set(QCL_SOURCES
+    "${QCL_DIR}/qcl_lexer.c"
+    "${QCL_DIR}/qcl_parser.c"
+    "${QCL_DIR}/qcl_eval.c")
+
+function(qsim_define_qcl target core)
+    add_library(${target} STATIC ${QCL_SOURCES})
+    target_include_directories(${target} PUBLIC "${QCL_DIR}/include")
+    target_include_directories(${target} PRIVATE "${QCL_DIR}")
+    target_compile_options(${target} PRIVATE ${QSIM_KERNEL_WARNINGS}
+                                             ${QSIM_KERNEL_FP})
+    target_link_libraries(${target} PUBLIC ${core})
+endfunction()
+
+qsim_define_qcl(qcl qsim_core)
+qsim_define_qcl(qcl_f64 qsim_core_f64)
+
+# ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
@@ -165,7 +191,8 @@ enable_testing()
 # precisely. Suites linked against qsim_core_f64 get an _f64 suffix.
 function(qsim_add_test name lib)
     set(exe "${name}")
-    if(NOT "${lib}" STREQUAL "qsim_core" AND NOT "${lib}" STREQUAL "qasm_parser")
+    if(NOT "${lib}" STREQUAL "qsim_core" AND NOT "${lib}" STREQUAL "qasm_parser"
+       AND NOT "${lib}" STREQUAL "qcl")
         set(exe "${name}_f64")
     endif()
     add_executable(${exe} "tests/${name}.c")
@@ -217,6 +244,14 @@ foreach(suite IN LISTS QASM_SUITES)
     qsim_add_test(${suite} qasm_parser_f64)
 endforeach()
 
+# QCL suites, in both precisions like everything else.
+set(QCL_SUITES test_qcl)
+
+foreach(suite IN LISTS QCL_SUITES)
+    qsim_add_test(${suite} qcl)
+    qsim_add_test(${suite} qcl_f64)
+endforeach()
+
 # test_fastpath pins the matrix classification, which is internal to the core:
 # without that, a bug that classified every matrix as general would leave the
 # phase 4 fast paths dead and every other assertion would still pass.
@@ -231,6 +266,11 @@ target_include_directories(test_qasm_lexer_f64 PRIVATE "${QASM_DIR}")
 
 # The example circuits are parsed and run from where they live, so a broken
 # example fails the suite instead of rotting in the repository.
+foreach(exe test_qcl test_qcl_f64)
+    target_compile_definitions(${exe}
+                               PRIVATE QCL_EXAMPLES_DIR="${QSIM_ROOT}/examples")
+endforeach()
+
 foreach(exe test_qasm_circuits test_qasm_circuits_f64 test_shor test_shor_f64)
     target_compile_definitions(${exe}
                                PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
@@ -312,7 +352,8 @@ set(QSIM_LINT "${QSIM_ROOT}/tools/lint_no_double.sh")
 
 add_test(NAME lint_no_double
          COMMAND "${QSIM_BASH}" "${QSIM_LINT}"
-                 "${QSIM_CORE_DIR}" "${QSIM_PLATFORM_DIR}" "${QASM_DIR}")
+                 "${QSIM_CORE_DIR}" "${QSIM_PLATFORM_DIR}" "${QASM_DIR}"
+                 "${QCL_DIR}")
 
 # A lint only ever run against clean code cannot be told apart from a lint that
 # does nothing, so both paths are exercised against fixtures.

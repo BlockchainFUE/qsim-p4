@@ -1,0 +1,54 @@
+// deutsch.qcl - Deutsch's algorithm, the smallest thing a quantum computer
+// does that a classical one cannot do as fast.
+//
+// A function f on one bit is either constant or balanced. Classically you must
+// evaluate it twice to find out; here one evaluation suffices, because the
+// query happens on a superposition of both inputs at once and the interference
+// afterwards keeps only the part of the answer that says which kind f is.
+//
+// The two oracles below are the two cases: one does nothing to y, so f is
+// constant, and one flips y with x, so f is balanced.
+
+procedure oracle_constant(qureg x, qureg y) {
+  // f(x) = 0, so y never changes. The argument is named to document the
+  // signature rather than because it is used.
+  Not(x); Not(x);
+}
+
+procedure oracle_balanced(qureg x, qureg y) {
+  CNot(y, x);   // f(x) = x
+}
+
+procedure deutsch(boolean balanced) {
+  qureg x[1];
+  qureg y[1];
+  int result = 0;
+
+  Not(y);        // y starts at |1> so the phase kickback has something to act on
+  H(x);
+  H(y);
+
+  if (balanced) { oracle_balanced(x, y); } else { oracle_constant(x, y); }
+
+  H(x);
+  measure x, result;
+
+  print "balanced =", balanced, "-> measured", result;
+
+  // Give the qubits back the way they were found. Leaving the scope releases
+  // them to the allocator, and the next routine to ask for one gets it in
+  // whatever state this one left it in - y is still in a superposition here,
+  // and without these two lines the second call to deutsch() below silently
+  // computes with someone else's leftovers and reads 0 for both cases.
+  //
+  // This is the burden `quscratch` exists to remove: with automatic
+  // uncomputation the language undoes the computation itself, and forgetting
+  // stops being possible. Until then it is the programmer's job, and this
+  // comment is here because the bug it describes is invisible and produces a
+  // plausible wrong answer.
+  reset x;
+  reset y;
+}
+
+deutsch(false);
+deutsch(true);

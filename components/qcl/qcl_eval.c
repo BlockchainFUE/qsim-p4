@@ -1,0 +1,1355 @@
+/*
+ * qcl_eval.c - walking the tree.
+ *
+ * A tree-walking interpreter rather than a compiler to bytecode: the programs
+ * this runs are tens to thousands of statements and every one of them is dwarfed
+ * by the gate it applies, so the interpreter's own speed is not a quantity worth
+ * optimising. What is worth having is that a failure points at a line.
+ *
+ * Quantum registers
+ * -----------------
+ * A register is a list of qubit indices, so `q[2..5]` and `a & b` are ordinary
+ * values rather than special forms, and a gate applies to whatever list it is
+ * handed. Qubits come from a bitmap allocator over the qsim_state; a declaration
+ * with a size allocates and one with an initialiser aliases, and leaving a scope
+ * frees exactly what was allocated in it.
+ *
+ * Single-qubit gates apply to every qubit of their argument, which is QCL's rule
+ * and the reason `H(q)` prepares a uniform superposition in one line. Two-qubit
+ * gates broadcast the way the OpenQASM parser broadcasts: equal sizes pair up
+ * elementwise, and a single qubit repeats.
+ *
+ * Emission
+ * --------
+ * Gates are not applied directly. Everything goes through emit(), which takes
+ * the triple qsim_apply_masked_1q takes - matrix, target, control mask - and
+ * currently applies it. That indirection is the whole point of the phase: the
+ * next increment makes emit() able to record instead, and `!op`, invocation
+ * under controls and scratch uncomputation all become transformations on what it
+ * recorded.
+ */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "qcl_internal.h"
+#include "qsim_platform.h"
+
+void qcl_set_error(qcl_error *err, uint32_t line, uint32_t column,
+                   const char *fmt, ...);
+
+struct qcl_program {
+    qcl_arena arena;
+    qcl_node *body;
+    qcl_node *routines;
+    unsigned peak_qubits;
+};
+
+/* -- interpreter state ----------------------------------------------------- */
+
+typedef struct {
+    const char *name;
+    qcl_value value;
+    unsigned scope;
+    int is_const;
+} symbol;
+
+typedef enum { FLOW_NORMAL, FLOW_RETURN, FLOW_ERROR } flow;
+
+typedef struct {
+    qcl_program *prog;
+    qsim_state *state;
+    qcl_output_fn out;
+    void *out_ctx;
+    qcl_error *err;
+
+    symbol *symbols;
+    unsigned n_symbols;
+    unsigned cap_symbols;
+    unsigned scope;
+
+    /* One bit per qubit of the register, set while it is allocated. */
+    uint64_t used;
+    unsigned n_qubits;
+    unsigned live_peak;
+
+    unsigned depth;
+    qcl_value return_value;
+    int failed;
+} interp;
+
+static flow fail_at(interp *in, const qcl_node *n, const char *fmt, ...)
+{
+    char buf[QCL_ERROR_LEN];
+    va_list ap;
+
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+
+    if (!in->failed) {
+        qcl_set_error(in->err, n != NULL ? n->line : 0u,
+                      n != NULL ? n->column : 0u, "%s", buf);
+        in->failed = 1;
+    }
+    return FLOW_ERROR;
+}
+
+/* -- output ---------------------------------------------------------------- */
+
+static void emit_line(interp *in, const char *text)
+{
+    if (in->out != NULL) {
+        in->out(in->out_ctx, text);
+    }
+}
+
+/* -- values ---------------------------------------------------------------- */
+
+static qcl_value value_int(int64_t v)
+{
+    qcl_value out;
+    memset(&out, 0, sizeof out);
+    out.kind = V_INT;
+    out.i = v;
+    return out;
+}
+
+static qcl_value value_real(qs_real v)
+{
+    qcl_value out;
+    memset(&out, 0, sizeof out);
+    out.kind = V_REAL;
+    out.r = v;
+    return out;
+}
+
+static qcl_value value_bool(int v)
+{
+    qcl_value out;
+    memset(&out, 0, sizeof out);
+    out.kind = V_BOOLEAN;
+    out.i = v != 0;
+    return out;
+}
+
+static qcl_value value_string(const char *s)
+{
+    qcl_value out;
+    memset(&out, 0, sizeof out);
+    out.kind = V_STRING;
+    out.s = s;
+    return out;
+}
+
+static int is_number(const qcl_value *v)
+{
+    return v->kind == V_INT || v->kind == V_REAL;
+}
+
+static qs_real as_real(const qcl_value *v)
+{
+    return v->kind == V_INT ? (qs_real)v->i : v->r;
+}
+
+static int truthy(const qcl_value *v)
+{
+    switch (v->kind) {
+    case V_BOOLEAN:
+    case V_INT:      return v->i != 0;
+    case V_REAL:     return v->r != QS_C(0.0);
+    default:         return 0;
+    }
+}
+
+/* -- symbols --------------------------------------------------------------- */
+
+static int symbols_grow(interp *in)
+{
+    const unsigned cap = in->cap_symbols == 0u ? 32u : in->cap_symbols * 2u;
+    symbol *grown = qsim_plat_alloc(cap * sizeof *grown, QSIM_MEM_FAST);
+
+    if (grown == NULL) {
+        return 0;
+    }
+    if (in->symbols != NULL) {
+        memcpy(grown, in->symbols, in->n_symbols * sizeof *grown);
+        qsim_plat_free(in->symbols);
+    }
+    in->symbols = grown;
+    in->cap_symbols = cap;
+    return 1;
+}
+
+static symbol *symbol_find(interp *in, const char *name)
+{
+    /* Backwards, so an inner declaration shadows an outer one. */
+    for (unsigned i = in->n_symbols; i-- > 0u;) {
+        if (strcmp(in->symbols[i].name, name) == 0) {
+            return &in->symbols[i];
+        }
+    }
+    return NULL;
+}
+
+static symbol *symbol_define(interp *in, const char *name, qcl_value value,
+                             int is_const)
+{
+    if (in->n_symbols == in->cap_symbols && !symbols_grow(in)) {
+        return NULL;
+    }
+    symbol *s = &in->symbols[in->n_symbols++];
+    s->name = name;
+    s->value = value;
+    s->scope = in->scope;
+    s->is_const = is_const;
+    return s;
+}
+
+/* -- the qubit allocator --------------------------------------------------- */
+
+/*
+ * The lowest free indices, contiguously where possible. Nothing in the
+ * simulator cares whether a register's qubits are adjacent - a register is a
+ * list - but keeping allocations low and packed means a program that uses four
+ * qubits needs a four-qubit state vector rather than a sixteen-qubit one.
+ */
+static int qubits_allocate(interp *in, unsigned n, uint32_t **out)
+{
+    if (n == 0u) {
+        *out = NULL;
+        return 1;
+    }
+
+    uint32_t *list = qsim_plat_alloc(n * sizeof *list, QSIM_MEM_FAST);
+    if (list == NULL) {
+        return 0;
+    }
+
+    unsigned found = 0u;
+    for (unsigned q = 0; q < in->n_qubits && found < n; ++q) {
+        if ((in->used & (UINT64_C(1) << q)) == 0u) {
+            list[found++] = q;
+        }
+    }
+    if (found < n) {
+        qsim_plat_free(list);
+        return 0;
+    }
+
+    unsigned live = 0u;
+    for (unsigned i = 0; i < n; ++i) {
+        in->used |= UINT64_C(1) << list[i];
+    }
+    for (unsigned q = 0; q < in->n_qubits; ++q) {
+        if ((in->used & (UINT64_C(1) << q)) != 0u) {
+            live++;
+        }
+    }
+    if (live > in->live_peak) {
+        in->live_peak = live;
+    }
+
+    *out = list;
+    return 1;
+}
+
+static void qubits_release(interp *in, const qcl_qureg *q)
+{
+    for (unsigned i = 0; i < q->n; ++i) {
+        in->used &= ~(UINT64_C(1) << q->qubits[i]);
+    }
+    qsim_plat_free(q->qubits);
+}
+
+static void scope_enter(interp *in)
+{
+    in->scope++;
+}
+
+static void scope_leave(interp *in)
+{
+    while (in->n_symbols > 0u && in->symbols[in->n_symbols - 1u].scope >= in->scope) {
+        symbol *s = &in->symbols[in->n_symbols - 1u];
+        if (s->value.kind == V_QUREG && s->value.q.owned) {
+            qubits_release(in, &s->value.q);
+        }
+        in->n_symbols--;
+    }
+    in->scope--;
+}
+
+/* -- gate emission --------------------------------------------------------- */
+
+/*
+ * The one place a gate reaches the simulator. Everything above this builds a
+ * matrix, a target and a mask; everything below is qsim_core.
+ */
+static void emit(interp *in, const qs_real m[8], unsigned target, uint64_t mask)
+{
+    qsim_apply_masked_1q(in->state, mask, target, m);
+}
+
+static void mat_set(qs_real m[8], qs_real a_re, qs_real a_im, qs_real b_re,
+                    qs_real b_im, qs_real c_re, qs_real c_im, qs_real d_re,
+                    qs_real d_im)
+{
+    m[0] = a_re; m[1] = a_im;
+    m[2] = b_re; m[3] = b_im;
+    m[4] = c_re; m[5] = c_im;
+    m[6] = d_re; m[7] = d_im;
+}
+
+typedef enum {
+    G_H, G_NOT, G_Y, G_Z, G_S, G_SDG, G_T, G_TDG,
+    G_RX, G_RY, G_RZ, G_PHASE,
+    G_CNOT, G_CPHASE, G_SWAP, G_TOFFOLI
+} builtin_gate;
+
+static void gate_matrix(builtin_gate g, qs_real theta, qs_real m[8])
+{
+    const qs_real z = QS_C(0.0), one = QS_C(1.0);
+    const qs_real h = QS_SQRT1_2;
+
+    switch (g) {
+    case G_H:   mat_set(m, h, z, h, z, h, z, -h, z); return;
+    case G_NOT:
+    case G_CNOT:
+    case G_TOFFOLI: mat_set(m, z, z, one, z, one, z, z, z); return;
+    case G_Y:   mat_set(m, z, z, z, -one, z, one, z, z); return;
+    case G_Z:   mat_set(m, one, z, z, z, z, z, -one, z); return;
+    case G_S:   mat_set(m, one, z, z, z, z, z, z, one); return;
+    case G_SDG: mat_set(m, one, z, z, z, z, z, z, -one); return;
+    case G_T:   mat_set(m, one, z, z, z, z, z, h, h); return;
+    case G_TDG: mat_set(m, one, z, z, z, z, z, h, -h); return;
+    case G_RX: {
+        const qs_real c = QS_COS(theta * QS_C(0.5));
+        const qs_real s = QS_SIN(theta * QS_C(0.5));
+        mat_set(m, c, z, z, -s, z, -s, c, z);
+        return;
+    }
+    case G_RY: {
+        const qs_real c = QS_COS(theta * QS_C(0.5));
+        const qs_real s = QS_SIN(theta * QS_C(0.5));
+        mat_set(m, c, z, -s, z, s, z, c, z);
+        return;
+    }
+    case G_RZ: {
+        const qs_real c = QS_COS(theta * QS_C(0.5));
+        const qs_real s = QS_SIN(theta * QS_C(0.5));
+        mat_set(m, c, -s, z, z, z, z, c, s);
+        return;
+    }
+    case G_PHASE:
+    case G_CPHASE:
+        mat_set(m, one, z, z, z, z, z, QS_COS(theta), QS_SIN(theta));
+        return;
+    case G_SWAP:
+        mat_set(m, z, z, one, z, one, z, z, z); /* built from CNOTs below */
+        return;
+    }
+}
+
+/* -- expression evaluation ------------------------------------------------- */
+
+static flow eval_expr(interp *in, const qcl_node *n, qcl_value *out);
+static flow exec_statement(interp *in, const qcl_node *n);
+
+static flow eval_index(interp *in, const qcl_node *n, qcl_value *out)
+{
+    qcl_value base;
+    if (eval_expr(in, n->a, &base) == FLOW_ERROR) {
+        return FLOW_ERROR;
+    }
+    if (base.kind != V_QUREG) {
+        return fail_at(in, n, "only a quantum register can be indexed");
+    }
+
+    qcl_value from, to;
+    if (eval_expr(in, n->b, &from) == FLOW_ERROR) {
+        return FLOW_ERROR;
+    }
+    to = from;
+    if (n->c != NULL && eval_expr(in, n->c, &to) == FLOW_ERROR) {
+        return FLOW_ERROR;
+    }
+    if (from.kind != V_INT || to.kind != V_INT) {
+        return fail_at(in, n, "a register index must be an integer");
+    }
+    if (from.i < 0 || to.i < from.i || (unsigned)to.i >= base.q.n) {
+        return fail_at(in, n,
+                       "index %lld..%lld is outside a register of %u qubits",
+                       (long long)from.i, (long long)to.i, base.q.n);
+    }
+
+    const unsigned count = (unsigned)(to.i - from.i) + 1u;
+    uint32_t *list = qsim_plat_alloc(count * sizeof *list, QSIM_MEM_FAST);
+    if (list == NULL) {
+        return fail_at(in, n, "out of memory");
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        list[i] = base.q.qubits[from.i + (int64_t)i];
+    }
+
+    memset(out, 0, sizeof *out);
+    out->kind = V_QUREG;
+    out->q.qubits = list;
+    out->q.n = count;
+    out->q.owned = 0; /* a slice names someone else's qubits */
+    return FLOW_NORMAL;
+}
+
+/*
+ * A slice or a concatenation produces a list nobody owns, and it is a temporary:
+ * whoever evaluated it frees the list without touching the qubits. Only a
+ * declaration's own register is `owned`, and only scope_leave frees those.
+ */
+static void value_dispose(qcl_value *v)
+{
+    if (v->kind == V_QUREG && !v->q.owned) {
+        qsim_plat_free(v->q.qubits);
+        v->q.qubits = NULL;
+        v->q.n = 0u;
+    }
+}
+
+static flow eval_binary(interp *in, const qcl_node *n, qcl_value *out)
+{
+    qcl_value a, b;
+
+    if (eval_expr(in, n->a, &a) == FLOW_ERROR) {
+        return FLOW_ERROR;
+    }
+
+    /* `and` and `or` short-circuit, which is worth having for `if (n > 0 and
+     * v[n] == 1)` to be writable at all. */
+    if (n->subkind == T_KW_AND || n->subkind == T_KW_OR) {
+        const int left = truthy(&a);
+        value_dispose(&a);
+        if ((n->subkind == T_KW_AND && !left) || (n->subkind == T_KW_OR && left)) {
+            *out = value_bool(left);
+            return FLOW_NORMAL;
+        }
+        if (eval_expr(in, n->b, &b) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        *out = value_bool(truthy(&b));
+        value_dispose(&b);
+        return FLOW_NORMAL;
+    }
+
+    if (eval_expr(in, n->b, &b) == FLOW_ERROR) {
+        value_dispose(&a);
+        return FLOW_ERROR;
+    }
+
+    /* Concatenation is the one operator whose operands are registers. */
+    if (n->subkind == T_AMP) {
+        if (a.kind != V_QUREG || b.kind != V_QUREG) {
+            value_dispose(&a);
+            value_dispose(&b);
+            return fail_at(in, n, "'&' joins two quantum registers");
+        }
+        const unsigned total = a.q.n + b.q.n;
+        uint32_t *list = qsim_plat_alloc(total * sizeof *list, QSIM_MEM_FAST);
+        if (list == NULL) {
+            value_dispose(&a);
+            value_dispose(&b);
+            return fail_at(in, n, "out of memory");
+        }
+        memcpy(list, a.q.qubits, a.q.n * sizeof *list);
+        memcpy(list + a.q.n, b.q.qubits, b.q.n * sizeof *list);
+
+        memset(out, 0, sizeof *out);
+        out->kind = V_QUREG;
+        out->q.qubits = list;
+        out->q.n = total;
+        out->q.owned = 0;
+
+        value_dispose(&a);
+        value_dispose(&b);
+        return FLOW_NORMAL;
+    }
+
+    if (a.kind == V_STRING || b.kind == V_STRING) {
+        if (n->subkind == T_EQ || n->subkind == T_NE) {
+            const int same = a.kind == b.kind && strcmp(a.s, b.s) == 0;
+            *out = value_bool(n->subkind == T_EQ ? same : !same);
+            return FLOW_NORMAL;
+        }
+        return fail_at(in, n, "strings support only == and !=");
+    }
+
+    if (!is_number(&a) || !is_number(&b)) {
+        if (n->subkind == T_EQ || n->subkind == T_NE) {
+            const int same = a.kind == b.kind && a.i == b.i;
+            *out = value_bool(n->subkind == T_EQ ? same : !same);
+            return FLOW_NORMAL;
+        }
+        value_dispose(&a);
+        value_dispose(&b);
+        return fail_at(in, n, "this operator needs numbers");
+    }
+
+    const int both_int = a.kind == V_INT && b.kind == V_INT;
+    const qs_real x = as_real(&a), y = as_real(&b);
+
+    switch (n->subkind) {
+    case T_PLUS:
+        *out = both_int ? value_int(a.i + b.i) : value_real(x + y);
+        return FLOW_NORMAL;
+    case T_MINUS:
+        *out = both_int ? value_int(a.i - b.i) : value_real(x - y);
+        return FLOW_NORMAL;
+    case T_STAR:
+        *out = both_int ? value_int(a.i * b.i) : value_real(x * y);
+        return FLOW_NORMAL;
+    case T_SLASH:
+        if (both_int) {
+            if (b.i == 0) {
+                return fail_at(in, n, "division by zero");
+            }
+            *out = value_int(a.i / b.i);
+        } else {
+            if (y == QS_C(0.0)) {
+                return fail_at(in, n, "division by zero");
+            }
+            *out = value_real(x / y);
+        }
+        return FLOW_NORMAL;
+    case T_PERCENT:
+        if (!both_int) {
+            return fail_at(in, n, "'%%' needs two integers");
+        }
+        if (b.i == 0) {
+            return fail_at(in, n, "division by zero");
+        }
+        *out = value_int(a.i % b.i);
+        return FLOW_NORMAL;
+    case T_CARET:
+        *out = value_real(QS_POW(x, y));
+        return FLOW_NORMAL;
+    case T_EQ: *out = value_bool(x == y); return FLOW_NORMAL;
+    case T_NE: *out = value_bool(x != y); return FLOW_NORMAL;
+    case T_LT: *out = value_bool(x < y);  return FLOW_NORMAL;
+    case T_LE: *out = value_bool(x <= y); return FLOW_NORMAL;
+    case T_GT: *out = value_bool(x > y);  return FLOW_NORMAL;
+    case T_GE: *out = value_bool(x >= y); return FLOW_NORMAL;
+    default:
+        return fail_at(in, n, "unknown operator");
+    }
+}
+
+/* -- builtin functions and gates ------------------------------------------- */
+
+static const struct {
+    const char *name;
+    uint8_t gate;
+    uint8_t n_params; /* leading classical parameters */
+    uint8_t n_regs;
+} GATES[] = {
+    {"H", G_H, 0u, 1u},         {"Not", G_NOT, 0u, 1u},
+    {"X", G_NOT, 0u, 1u},       {"Y", G_Y, 0u, 1u},
+    {"Z", G_Z, 0u, 1u},         {"S", G_S, 0u, 1u},
+    {"Sdg", G_SDG, 0u, 1u},     {"T", G_T, 0u, 1u},
+    {"Tdg", G_TDG, 0u, 1u},     {"Rx", G_RX, 1u, 1u},
+    {"Ry", G_RY, 1u, 1u},       {"Rz", G_RZ, 1u, 1u},
+    {"Phase", G_PHASE, 1u, 1u}, {"CNot", G_CNOT, 0u, 2u},
+    {"CPhase", G_CPHASE, 1u, 2u}, {"Swap", G_SWAP, 0u, 2u},
+    {"Toffoli", G_TOFFOLI, 0u, 3u}
+};
+
+#define N_GATES (sizeof GATES / sizeof GATES[0])
+
+static const struct {
+    const char *name;
+    uint8_t arity;
+} FUNCTIONS[] = {
+    {"sin", 1u}, {"cos", 1u}, {"tan", 1u}, {"exp", 1u}, {"log", 1u},
+    {"sqrt", 1u}, {"abs", 1u}, {"floor", 1u}, {"ceil", 1u}, {"max", 2u},
+    {"min", 2u}, {"pow", 2u}
+};
+
+#define N_FUNCTIONS (sizeof FUNCTIONS / sizeof FUNCTIONS[0])
+
+static flow call_builtin_function(interp *in, const qcl_node *n, unsigned which,
+                                  const qcl_value *args, unsigned n_args,
+                                  qcl_value *out)
+{
+    if (n_args != FUNCTIONS[which].arity) {
+        return fail_at(in, n, "%s takes %u argument(s), %u given",
+                       FUNCTIONS[which].name, FUNCTIONS[which].arity, n_args);
+    }
+    for (unsigned i = 0; i < n_args; ++i) {
+        if (!is_number(&args[i])) {
+            return fail_at(in, n, "%s needs numbers", FUNCTIONS[which].name);
+        }
+    }
+
+    const qs_real x = as_real(&args[0]);
+    const qs_real y = n_args > 1u ? as_real(&args[1]) : QS_C(0.0);
+
+    switch (which) {
+    case 0: *out = value_real(QS_SIN(x)); return FLOW_NORMAL;
+    case 1: *out = value_real(QS_COS(x)); return FLOW_NORMAL;
+    case 2: *out = value_real(QS_TAN(x)); return FLOW_NORMAL;
+    case 3: *out = value_real(QS_EXP(x)); return FLOW_NORMAL;
+    case 4:
+        if (x <= QS_C(0.0)) {
+            return fail_at(in, n, "log of a non-positive value");
+        }
+        *out = value_real(QS_LOG(x));
+        return FLOW_NORMAL;
+    case 5:
+        if (x < QS_C(0.0)) {
+            return fail_at(in, n, "sqrt of a negative value");
+        }
+        *out = value_real(QS_SQRT(x));
+        return FLOW_NORMAL;
+    case 6:
+        *out = args[0].kind == V_INT ? value_int(args[0].i < 0 ? -args[0].i
+                                                              : args[0].i)
+                                     : value_real(QS_FABS(x));
+        return FLOW_NORMAL;
+    case 7: *out = value_int((int64_t)x - (x < QS_C(0.0) && (qs_real)(int64_t)x != x ? 1 : 0));
+        return FLOW_NORMAL;
+    case 8: *out = value_int((int64_t)x + (x > QS_C(0.0) && (qs_real)(int64_t)x != x ? 1 : 0));
+        return FLOW_NORMAL;
+    case 9:
+        *out = args[0].kind == V_INT && args[1].kind == V_INT
+                   ? value_int(args[0].i > args[1].i ? args[0].i : args[1].i)
+                   : value_real(x > y ? x : y);
+        return FLOW_NORMAL;
+    case 10:
+        *out = args[0].kind == V_INT && args[1].kind == V_INT
+                   ? value_int(args[0].i < args[1].i ? args[0].i : args[1].i)
+                   : value_real(x < y ? x : y);
+        return FLOW_NORMAL;
+    default:
+        *out = value_real(QS_POW(x, y));
+        return FLOW_NORMAL;
+    }
+}
+
+/*
+ * A gate call. Single-qubit gates apply to every qubit of their register; the
+ * two- and three-qubit ones broadcast the way the OpenQASM parser does, pairing
+ * equal-sized registers elementwise and repeating a single qubit.
+ */
+static flow call_gate(interp *in, const qcl_node *n, unsigned which,
+                      const qcl_value *args, unsigned n_args)
+{
+    const unsigned n_params = GATES[which].n_params;
+    const unsigned n_regs = GATES[which].n_regs;
+
+    if (n_args != n_params + n_regs) {
+        return fail_at(in, n, "%s takes %u argument(s), %u given",
+                       GATES[which].name, n_params + n_regs, n_args);
+    }
+
+    qs_real theta = QS_C(0.0);
+    if (n_params == 1u) {
+        if (!is_number(&args[0])) {
+            return fail_at(in, n, "%s takes an angle first", GATES[which].name);
+        }
+        theta = as_real(&args[0]);
+    }
+
+    const qcl_value *regs = args + n_params;
+    for (unsigned i = 0; i < n_regs; ++i) {
+        if (regs[i].kind != V_QUREG) {
+            return fail_at(in, n, "%s takes quantum registers",
+                           GATES[which].name);
+        }
+    }
+
+    unsigned width = 1u;
+    for (unsigned i = 0; i < n_regs; ++i) {
+        if (regs[i].q.n > 1u) {
+            if (width > 1u && regs[i].q.n != width) {
+                return fail_at(in, n,
+                               "registers of %u and %u qubits cannot be paired",
+                               width, regs[i].q.n);
+            }
+            width = regs[i].q.n;
+        }
+    }
+
+    qs_real m[8];
+    gate_matrix((builtin_gate)GATES[which].gate, theta, m);
+
+    for (unsigned k = 0; k < width; ++k) {
+        unsigned q[3];
+        for (unsigned i = 0; i < n_regs; ++i) {
+            q[i] = regs[i].q.qubits[regs[i].q.n > 1u ? k : 0u];
+        }
+        for (unsigned i = 0; i < n_regs; ++i) {
+            for (unsigned j = 0; j < i; ++j) {
+                if (q[i] == q[j]) {
+                    return fail_at(in, n,
+                                   "%s would act on qubit %u twice at once",
+                                   GATES[which].name, q[i]);
+                }
+            }
+        }
+
+        switch ((builtin_gate)GATES[which].gate) {
+        case G_CNOT:
+        case G_CPHASE:
+            /* QCL names the target first and the control second. */
+            emit(in, m, q[0], UINT64_C(1) << q[1]);
+            break;
+        case G_TOFFOLI:
+            emit(in, m, q[0], (UINT64_C(1) << q[1]) | (UINT64_C(1) << q[2]));
+            break;
+        case G_SWAP:
+            /* Three CNOTs: the shape every operation here has is one target and
+             * a mask, and a swap is the one gate that does not fit it. */
+            emit(in, m, q[0], UINT64_C(1) << q[1]);
+            emit(in, m, q[1], UINT64_C(1) << q[0]);
+            emit(in, m, q[0], UINT64_C(1) << q[1]);
+            break;
+        default:
+            emit(in, m, q[0], 0u);
+            break;
+        }
+    }
+    return FLOW_NORMAL;
+}
+
+/* -- user routines --------------------------------------------------------- */
+
+static const qcl_node *find_routine(const interp *in, const char *name)
+{
+    for (const qcl_node *r = in->prog->routines; r != NULL; r = r->next) {
+        if (strcmp(r->text, name) == 0) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+static flow call_routine(interp *in, const qcl_node *site, const qcl_node *routine,
+                         const qcl_value *args, unsigned n_args, qcl_value *out)
+{
+    unsigned n_params = 0u;
+    for (const qcl_node *param = routine->list; param != NULL; param = param->next) {
+        n_params++;
+    }
+    if (n_args != n_params) {
+        return fail_at(in, site, "%s takes %u argument(s), %u given",
+                       routine->text, n_params, n_args);
+    }
+    if (in->depth >= QCL_MAX_DEPTH) {
+        return fail_at(in, site, "recursion deeper than %d calls", QCL_MAX_DEPTH);
+    }
+
+    /*
+     * A call sees its arguments and nothing else. The scope is entered at a
+     * depth above every caller's, so a routine cannot reach a variable it was
+     * not handed - which is what makes a routine's body checkable by reading it.
+     */
+    const unsigned saved_scope = in->scope;
+    const unsigned saved_symbols = in->n_symbols;
+    in->scope++;
+
+    unsigned i = 0u;
+    for (const qcl_node *param = routine->list; param != NULL; param = param->next) {
+        qcl_value bound = args[i++];
+
+        /* An integer handed to a real parameter widens on the way in, so that
+         * `half(7)` computes 3.5 and not 3. Nothing else converts: a register
+         * where a number is expected is a mistake, not a coercion. */
+        if ((qcl_type)param->subkind == TY_REAL && bound.kind == V_INT) {
+            bound = value_real((qs_real)bound.i);
+        }
+
+        if (bound.kind == V_QUREG) {
+            /* Parameters alias the caller's qubits; only the caller frees. */
+            uint32_t *copy = qsim_plat_alloc(
+                (bound.q.n == 0u ? 1u : bound.q.n) * sizeof *copy, QSIM_MEM_FAST);
+            if (copy == NULL) {
+                in->n_symbols = saved_symbols;
+                in->scope = saved_scope;
+                return fail_at(in, site, "out of memory");
+            }
+            memcpy(copy, bound.q.qubits, bound.q.n * sizeof *copy);
+            bound.q.qubits = copy;
+            bound.q.owned = 0;
+        }
+        if (symbol_define(in, param->text, bound, 0) == NULL) {
+            in->n_symbols = saved_symbols;
+            in->scope = saved_scope;
+            return fail_at(in, site, "out of memory");
+        }
+    }
+
+    in->depth++;
+    in->return_value = value_int(0);
+    const flow f = exec_statement(in, routine->a);
+    in->depth--;
+
+    /* Free the parameter aliases, then restore the caller's frame. */
+    for (unsigned k = saved_symbols; k < in->n_symbols; ++k) {
+        qcl_value *v = &in->symbols[k].value;
+        if (v->kind == V_QUREG && !v->q.owned) {
+            qsim_plat_free(v->q.qubits);
+        } else if (v->kind == V_QUREG) {
+            qubits_release(in, &v->q);
+        }
+    }
+    in->n_symbols = saved_symbols;
+    in->scope = saved_scope;
+
+    if (f == FLOW_ERROR) {
+        return FLOW_ERROR;
+    }
+    if (out != NULL) {
+        *out = in->return_value;
+    }
+    return FLOW_NORMAL;
+}
+
+static flow eval_call(interp *in, const qcl_node *n, qcl_value *out, int as_stmt)
+{
+    qcl_value args[8];
+    unsigned n_args = 0u;
+
+    for (const qcl_node *arg = n->list; arg != NULL; arg = arg->next) {
+        if (n_args >= 8u) {
+            return fail_at(in, n, "a call takes at most 8 arguments");
+        }
+        if (eval_expr(in, arg, &args[n_args]) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        n_args++;
+    }
+
+    flow result = FLOW_NORMAL;
+    const qcl_node *routine = find_routine(in, n->text);
+
+    if (routine != NULL) {
+        result = call_routine(in, n, routine, args, n_args, out);
+    } else {
+        unsigned which = N_GATES;
+        for (unsigned i = 0; i < N_GATES; ++i) {
+            if (strcmp(GATES[i].name, n->text) == 0) {
+                which = i;
+                break;
+            }
+        }
+        if (which < N_GATES) {
+            if (in->state == NULL) {
+                result = fail_at(in, n, "%s needs a quantum register, and this "
+                                        "program was run without one",
+                                 n->text);
+            } else {
+                result = call_gate(in, n, which, args, n_args);
+                if (out != NULL) {
+                    *out = value_int(0);
+                }
+            }
+        } else {
+            unsigned fn = N_FUNCTIONS;
+            for (unsigned i = 0; i < N_FUNCTIONS; ++i) {
+                if (strcmp(FUNCTIONS[i].name, n->text) == 0) {
+                    fn = i;
+                    break;
+                }
+            }
+            if (fn < N_FUNCTIONS) {
+                qcl_value v = value_int(0);
+                result = call_builtin_function(in, n, fn, args, n_args, &v);
+                if (out != NULL) {
+                    *out = v;
+                }
+            } else {
+                result = fail_at(in, n, "unknown routine '%s'", n->text);
+            }
+        }
+    }
+
+    for (unsigned i = 0; i < n_args; ++i) {
+        value_dispose(&args[i]);
+    }
+    (void)as_stmt;
+    return result;
+}
+
+static flow eval_expr(interp *in, const qcl_node *n, qcl_value *out)
+{
+    memset(out, 0, sizeof *out);
+
+    switch ((qcl_node_kind)n->kind) {
+    case N_INT:    *out = value_int(n->ival);  return FLOW_NORMAL;
+    case N_REAL:   *out = value_real(n->rval); return FLOW_NORMAL;
+    case N_BOOL:   *out = value_bool((int)n->ival); return FLOW_NORMAL;
+    case N_STRING: *out = value_string(n->text); return FLOW_NORMAL;
+
+    case N_IDENT: {
+        if (strcmp(n->text, "pi") == 0) {
+            *out = value_real(QS_PI);
+            return FLOW_NORMAL;
+        }
+        const symbol *s = symbol_find(in, n->text);
+        if (s == NULL) {
+            return fail_at(in, n, "'%s' is not defined", n->text);
+        }
+        *out = s->value;
+        if (out->kind == V_QUREG) {
+            /* Hand out an alias, never the owner's list. */
+            uint32_t *copy = qsim_plat_alloc(
+                (out->q.n == 0u ? 1u : out->q.n) * sizeof *copy, QSIM_MEM_FAST);
+            if (copy == NULL) {
+                return fail_at(in, n, "out of memory");
+            }
+            memcpy(copy, out->q.qubits, out->q.n * sizeof *copy);
+            out->q.qubits = copy;
+            out->q.owned = 0;
+        }
+        return FLOW_NORMAL;
+    }
+
+    case N_UNARY: {
+        qcl_value v;
+        if (eval_expr(in, n->a, &v) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        if (n->subkind == T_KW_NOT) {
+            *out = value_bool(!truthy(&v));
+            value_dispose(&v);
+            return FLOW_NORMAL;
+        }
+        if (!is_number(&v)) {
+            value_dispose(&v);
+            return fail_at(in, n, "'-' needs a number");
+        }
+        *out = v.kind == V_INT ? value_int(-v.i) : value_real(-v.r);
+        return FLOW_NORMAL;
+    }
+
+    case N_BINARY: return eval_binary(in, n, out);
+    case N_INDEX:  return eval_index(in, n, out);
+    case N_CALL:   return eval_call(in, n, out, 0);
+
+    default:
+        return fail_at(in, n, "this is not a value");
+    }
+}
+
+/* -- statements ------------------------------------------------------------ */
+
+/* Formats a value for print. The cast to double is for printf's varargs, which
+ * promote by definition; nothing here computes in double. */
+static void format_value(const qcl_value *v, char *buf, size_t n)
+{
+    switch (v->kind) {
+    case V_INT:
+        (void)snprintf(buf, n, "%lld", (long long)v->i);
+        return;
+    case V_REAL:
+        (void)snprintf(buf, n, "%.6g", (double)v->r); /* qsim-lint: allow-double */
+        return;
+    case V_BOOLEAN:
+        (void)snprintf(buf, n, "%s", v->i != 0 ? "true" : "false");
+        return;
+    case V_STRING:
+        (void)snprintf(buf, n, "%s", v->s);
+        return;
+    case V_QUREG: {
+        size_t off = (size_t)snprintf(buf, n, "qureg[%u]:", v->q.n);
+        for (unsigned i = 0; i < v->q.n && off + 8u < n; ++i) {
+            off += (size_t)snprintf(buf + off, n - off, " %u", v->q.qubits[i]);
+        }
+        return;
+    }
+    default:
+        (void)snprintf(buf, n, "<none>");
+        return;
+    }
+}
+
+static flow exec_declaration(interp *in, const qcl_node *n)
+{
+    const qcl_type type = (qcl_type)n->subkind;
+    qcl_value value;
+    memset(&value, 0, sizeof value);
+
+    if (symbol_find(in, n->text) != NULL) {
+        const symbol *s = symbol_find(in, n->text);
+        if (s->scope == in->scope) {
+            return fail_at(in, n, "'%s' is already declared in this scope",
+                           n->text);
+        }
+    }
+
+    const int quantum = type == TY_QUREG || type == TY_QUVOID
+                        || type == TY_QUCONST || type == TY_QUSCRATCH;
+
+    if (quantum) {
+        if (in->state == NULL) {
+            return fail_at(in, n, "this program was run without a register");
+        }
+        if (n->a != NULL) {
+            qcl_value size;
+            if (eval_expr(in, n->a, &size) == FLOW_ERROR) {
+                return FLOW_ERROR;
+            }
+            if (size.kind != V_INT || size.i <= 0) {
+                return fail_at(in, n, "a register size must be a positive "
+                                      "integer");
+            }
+            value.kind = V_QUREG;
+            value.q.n = (unsigned)size.i;
+            value.q.owned = 1;
+            if (!qubits_allocate(in, value.q.n, &value.q.qubits)) {
+                return fail_at(in, n,
+                               "no room for %u more qubits: the register holds "
+                               "%u and they are in use",
+                               value.q.n, in->n_qubits);
+            }
+        } else {
+            if (eval_expr(in, n->b, &value) == FLOW_ERROR) {
+                return FLOW_ERROR;
+            }
+            if (value.kind != V_QUREG) {
+                return fail_at(in, n, "'%s' is declared as a register but given "
+                                      "something else",
+                               n->text);
+            }
+            value.q.owned = 0; /* an alias */
+        }
+    } else if (n->b != NULL) {
+        if (eval_expr(in, n->b, &value) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        if (type == TY_REAL && value.kind == V_INT) {
+            value = value_real((qs_real)value.i);
+        }
+    } else {
+        switch (type) {
+        case TY_INT:     value = value_int(0); break;
+        case TY_REAL:    value = value_real(QS_C(0.0)); break;
+        case TY_BOOLEAN: value = value_bool(0); break;
+        default:         value = value_string(""); break;
+        }
+    }
+
+    if (symbol_define(in, n->text, value, (int)n->ival) == NULL) {
+        return fail_at(in, n, "out of memory");
+    }
+    return FLOW_NORMAL;
+}
+
+static flow exec_statement(interp *in, const qcl_node *n)
+{
+    switch ((qcl_node_kind)n->kind) {
+    case N_BLOCK: {
+        scope_enter(in);
+        for (const qcl_node *stmt = n->list; stmt != NULL; stmt = stmt->next) {
+            const flow f = exec_statement(in, stmt);
+            if (f != FLOW_NORMAL) {
+                scope_leave(in);
+                return f;
+            }
+        }
+        scope_leave(in);
+        return FLOW_NORMAL;
+    }
+
+    case N_DECL: return exec_declaration(in, n);
+
+    case N_ASSIGN: {
+        symbol *s = symbol_find(in, n->text);
+        if (s == NULL) {
+            return fail_at(in, n, "'%s' is not defined", n->text);
+        }
+        if (s->is_const) {
+            return fail_at(in, n, "'%s' is constant", n->text);
+        }
+        qcl_value v;
+        if (eval_expr(in, n->a, &v) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        if (s->value.kind == V_QUREG || v.kind == V_QUREG) {
+            value_dispose(&v);
+            return fail_at(in, n, "a quantum register cannot be reassigned");
+        }
+        if (s->value.kind == V_REAL && v.kind == V_INT) {
+            v = value_real((qs_real)v.i);
+        }
+        s->value = v;
+        return FLOW_NORMAL;
+    }
+
+    case N_IF: {
+        qcl_value cond;
+        if (eval_expr(in, n->a, &cond) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        const int taken = truthy(&cond);
+        value_dispose(&cond);
+
+        if (taken) {
+            return exec_statement(in, n->b);
+        }
+        return n->c != NULL ? exec_statement(in, n->c) : FLOW_NORMAL;
+    }
+
+    case N_FOR: {
+        qcl_value from, to, step;
+        if (eval_expr(in, n->a, &from) == FLOW_ERROR
+            || eval_expr(in, n->b, &to) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        step = value_int(1);
+        if (n->c != NULL && eval_expr(in, n->c, &step) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        if (from.kind != V_INT || to.kind != V_INT || step.kind != V_INT) {
+            return fail_at(in, n, "a loop runs over integers");
+        }
+        if (step.i == 0) {
+            return fail_at(in, n, "a loop step of zero would never end");
+        }
+
+        scope_enter(in);
+        symbol *var = symbol_define(in, n->text, value_int(from.i), 0);
+        if (var == NULL) {
+            scope_leave(in);
+            return fail_at(in, n, "out of memory");
+        }
+
+        for (int64_t i = from.i; step.i > 0 ? i <= to.i : i >= to.i; i += step.i) {
+            /* The variable is looked up again each turn: the body may have
+             * shadowed or the table may have been reallocated. */
+            symbol *loop = symbol_find(in, n->text);
+            loop->value = value_int(i);
+
+            const flow f = exec_statement(in, n->list);
+            if (f != FLOW_NORMAL) {
+                scope_leave(in);
+                return f;
+            }
+        }
+        scope_leave(in);
+        return FLOW_NORMAL;
+    }
+
+    case N_WHILE:
+    case N_UNTIL: {
+        /* `until` tests after the body, so it always runs once. */
+        const int test_first = n->kind == N_WHILE;
+        unsigned turns = 0u;
+
+        for (;;) {
+            if (test_first) {
+                qcl_value cond;
+                if (eval_expr(in, n->a, &cond) == FLOW_ERROR) {
+                    return FLOW_ERROR;
+                }
+                const int go = truthy(&cond);
+                value_dispose(&cond);
+                if (!go) {
+                    return FLOW_NORMAL;
+                }
+            }
+
+            const flow f = exec_statement(in, n->list);
+            if (f != FLOW_NORMAL) {
+                return f;
+            }
+
+            if (!test_first) {
+                qcl_value cond;
+                if (eval_expr(in, n->a, &cond) == FLOW_ERROR) {
+                    return FLOW_ERROR;
+                }
+                const int stop = truthy(&cond);
+                value_dispose(&cond);
+                if (stop) {
+                    return FLOW_NORMAL;
+                }
+            }
+
+            if (++turns > 100000000u) {
+                return fail_at(in, n, "loop ran a hundred million times; "
+                                      "assuming it will not stop");
+            }
+        }
+    }
+
+    case N_PRINT: {
+        char line[512];
+        size_t off = 0u;
+
+        for (const qcl_node *e = n->list; e != NULL; e = e->next) {
+            qcl_value v;
+            if (eval_expr(in, e, &v) == FLOW_ERROR) {
+                return FLOW_ERROR;
+            }
+            char piece[256];
+            format_value(&v, piece, sizeof piece);
+            value_dispose(&v);
+
+            off += (size_t)snprintf(line + off, sizeof line - off, "%s%s",
+                                    off == 0u ? "" : " ", piece);
+            if (off >= sizeof line) {
+                break;
+            }
+        }
+        line[sizeof line - 1u] = '\0';
+        emit_line(in, line);
+        return FLOW_NORMAL;
+    }
+
+    case N_DUMP: {
+        if (in->state == NULL) {
+            return fail_at(in, n, "there is no register to dump");
+        }
+        char line[128];
+        const uint64_t dim = qsim_dim(in->state);
+        const qs_real *re = qsim_re(in->state);
+        const qs_real *im = qsim_im(in->state);
+
+        for (uint64_t i = 0; i < dim; ++i) {
+            const double p = (double)re[i] * (double)re[i]  /* qsim-lint: allow-double */
+                             + (double)im[i] * (double)im[i]; /* qsim-lint: allow-double */
+            if (p < 1e-12) {
+                continue;
+            }
+            (void)snprintf(line, sizeof line,
+                           "  |%llu> %.6f %+.6fi   p = %.6f",
+                           (unsigned long long)i,
+                           (double)re[i], (double)im[i], p); /* qsim-lint: allow-double */
+            emit_line(in, line);
+        }
+        return FLOW_NORMAL;
+    }
+
+    case N_MEASURE: {
+        if (in->state == NULL) {
+            return fail_at(in, n, "there is nothing to measure");
+        }
+        qcl_value target;
+        if (eval_expr(in, n->a, &target) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        if (target.kind != V_QUREG) {
+            value_dispose(&target);
+            return fail_at(in, n, "only a quantum register can be measured");
+        }
+
+        /* Bit i of the result is qubit i of the register, which is the same
+         * little-endian convention the rest of the project uses. */
+        int64_t bits = 0;
+        for (unsigned i = 0; i < target.q.n; ++i) {
+            if (qsim_measure(in->state, target.q.qubits[i]) != 0) {
+                bits |= (int64_t)1 << i;
+            }
+        }
+        value_dispose(&target);
+
+        if (n->text != NULL) {
+            symbol *s = symbol_find(in, n->text);
+            if (s == NULL) {
+                return fail_at(in, n, "'%s' is not defined", n->text);
+            }
+            s->value = value_int(bits);
+        }
+        return FLOW_NORMAL;
+    }
+
+    case N_RESET: {
+        if (in->state == NULL) {
+            return fail_at(in, n, "there is no register to reset");
+        }
+        if (n->a == NULL) {
+            qsim_reset(in->state);
+            return FLOW_NORMAL;
+        }
+        qcl_value target;
+        if (eval_expr(in, n->a, &target) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        if (target.kind != V_QUREG) {
+            value_dispose(&target);
+            return fail_at(in, n, "only a quantum register can be reset");
+        }
+        for (unsigned i = 0; i < target.q.n; ++i) {
+            const unsigned q = target.q.qubits[i];
+            if (qsim_measure(in->state, q) != 0) {
+                qs_real m[8];
+                gate_matrix(G_NOT, QS_C(0.0), m);
+                emit(in, m, q, 0u);
+            }
+        }
+        value_dispose(&target);
+        return FLOW_NORMAL;
+    }
+
+    case N_RETURN: {
+        if (n->a != NULL) {
+            qcl_value v;
+            if (eval_expr(in, n->a, &v) == FLOW_ERROR) {
+                return FLOW_ERROR;
+            }
+            in->return_value = v;
+        }
+        return FLOW_RETURN;
+    }
+
+    case N_CALL_STMT: return eval_call(in, n->a, NULL, 1);
+
+    case N_INVERSE:
+        return fail_at(in, n,
+                       "'!' needs the operation trace, which is the next thing "
+                       "to be written");
+
+    default:
+        return fail_at(in, n, "this statement cannot be run");
+    }
+}
+
+/* -- entry point ----------------------------------------------------------- */
+
+qcl_status qcl_run(qcl_program *p, qsim_state *s, qcl_output_fn out, void *ctx,
+                   qcl_error *err)
+{
+    assert(p != NULL);
+
+    if (err != NULL) {
+        err->line = 0;
+        err->column = 0;
+        err->message[0] = '\0';
+    }
+
+    interp in;
+    memset(&in, 0, sizeof in);
+    in.prog = p;
+    in.state = s;
+    in.out = out;
+    in.out_ctx = ctx;
+    in.err = err;
+    in.n_qubits = s != NULL ? qsim_n_qubits(s) : 0u;
+
+    flow f = FLOW_NORMAL;
+    for (const qcl_node *stmt = p->body; stmt != NULL && f == FLOW_NORMAL;
+         stmt = stmt->next) {
+        f = exec_statement(&in, stmt);
+    }
+
+    /* Whatever the program left declared at the top level. */
+    in.scope = 1u;
+    scope_leave(&in);
+    qsim_plat_free(in.symbols);
+
+    p->peak_qubits = in.live_peak;
+
+    if (f == FLOW_ERROR) {
+        return QCL_ERR_RUNTIME;
+    }
+    return QCL_OK;
+}

@@ -528,11 +528,11 @@ deliberate decision rather than an oversight:
 |---|---|---|
 | 0 | host scaffolding, build, test harness, lint | **done**, tests green on macOS/arm64 |
 | 1 | state vector core, gate kernels, measurement | **done**, 25 tests green, 17/20 mutants killed |
-| 2 | OpenQASM 2.0 subset parser | **done**, 47 tests green, 38/41 mutants killed |
+| 2 | OpenQASM 2.0 subset parser | **done**, 51 tests green, 40/43 mutants killed |
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths and the multi-core split done**; SIMD waits for the target |
 | 5 | numerical verification against Qiskit, error study, benchmarks | **done** |
-| 6 | QCL-style interpreter | **in progress**: the kernel primitive it needs is in |
+| 6 | QCL-style interpreter | **in progress**: the language runs; `!`, controls and uncomputation next |
 
 **The work order is now 2, 4, 5, 3.** Development continues on the host and the ESP32-P4 port
 comes after the kernel and the error study, not before them. The phase *numbers* are left
@@ -550,7 +550,51 @@ Do not start a phase before the previous one in the work order has its tests pas
 host. One git commit per closed phase. Anything that cannot be tested on the host is marked
 unverified in its commit message.
 
-## QCL, and the one primitive it needs
+## QCL
+
+Phase 6, in increments. What runs today: the classical language in full - `int`, `real`,
+`boolean`, `string`, expressions with QCL's precedence, `if`, `for`, `while`, `until`,
+`procedure` and `function` with recursion and lexical scope - and quantum registers with
+slicing (`q[2..5]`), concatenation (`a & b`), the standard gates, `measure`, `reset` and
+`dump`. `examples/` holds programs the suite runs.
+
+What is not in yet: `!` for inverse application, invocation under controls, `quscratch` and
+its automatic uncomputation, and the `operator`/`qufunct` distinction being enforced. The
+parser accepts all of it; the evaluator refuses what it cannot yet do, by name.
+
+Divergences from Oemer's QCL, all of them deliberate:
+
+- **No `complex` type.** The kernel has no complex arithmetic and a language type that could
+  only be printed would be a decoration.
+- **Single-qubit gates apply to every qubit of their argument**, and two-qubit gates broadcast
+  the way the OpenQASM parser does - equal sizes pair elementwise, a single qubit repeats.
+  Oemer's rules are close but not identical, and this way one broadcast rule covers the whole
+  project.
+- **`CNot(target, control)`** keeps QCL's argument order, which is the opposite of OpenQASM's.
+  It is the sort of thing that produces a working-looking program with the operands swapped,
+  so both are stated wherever either appears.
+- **`until` tests after the body**, so it always runs once.
+- **A routine sees its arguments and nothing else.** QCL is more permissive about globals; a
+  routine whose behaviour can be read off its own text is worth more here than compatibility.
+
+### The representation everything rests on
+
+The interpreter does not apply gates. It *emits* operations, each one a 2x2 matrix, a target
+qubit and a control mask - `qsim_apply_masked_1q`'s signature - and the three features that
+would otherwise each need a compiler pass are transformations on the list of them:
+
+| feature | what it is on the trace |
+|---|---|
+| `!op`, apply the inverse | walk it backwards, conjugate-transpose each matrix |
+| invoke a routine under controls | OR the extra controls into every mask |
+| `quscratch` uncomputation | keep the trace, apply its inverse when the scratch dies |
+
+No table of per-gate inverses, no special case per gate for controlled invocation. A gate's
+inverse is arithmetic on eight numbers, and a controlled routine is a bitwise OR. SWAP is the
+one gate that does not fit the shape, so in a traced context it becomes its three CNOTs, which
+is exact and three sweeps rather than one.
+
+### The one primitive it needed
 
 Phase 6 is a QCL-style interpreter: Ömer's language, so classical types and control flow
 beside quantum registers, four kinds of routine, application of an inverse with `!`, invoking
@@ -574,8 +618,8 @@ compiler pass. A gate's inverse is arithmetic on eight numbers, and a controlled
 bitwise OR. SWAP is the one gate that does not fit the shape, so in a traced context it
 becomes its three CNOTs, which is exact and three sweeps rather than one.
 
-The kernel needed exactly one new function for this, `qsim_apply_masked_1q`: any 2x2 matrix on
-a target, under any set of controls given as a bitmask. It generalises the three application
+`qsim_apply_masked_1q` applies any 2x2 matrix to a target under any set of controls given as a
+bitmask. It generalises the three application
 functions phase 1 wrote - no controls, one control, multi-controlled X - and delegates the
 first two to them, so the phase 4 specialisations still apply where they can and only two or
 more controls reach the masked sweep.

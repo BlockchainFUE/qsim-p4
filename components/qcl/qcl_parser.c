@@ -1,0 +1,883 @@
+/*
+ * qcl_parser.c - recursive descent from tokens to a syntax tree.
+ *
+ * The grammar is Oemer's, minus what CLAUDE.md records as left out. Precedence,
+ * from loosest to tightest:
+ *
+ *     or
+ *     and
+ *     not                       (prefix)
+ *     == != < <= > >=
+ *     &                         register concatenation
+ *     + -
+ *     * / %
+ *     ^                         right associative
+ *     -                         (prefix)
+ *     f(x)  q[i]  q[i..j]       (postfix)
+ *
+ * Concatenation sits between comparison and addition because its operands are
+ * registers and its result is a register: it never mixes with arithmetic, and
+ * putting it there means `a & b` needs no parentheses in a gate argument while
+ * `x + y` still binds tighter than anything that could take a register.
+ *
+ * The tree is built in an arena and never rewritten, so nothing here frees
+ * anything; a failed parse releases the arena in one call. Errors carry a line
+ * and a column and never abort - the input is a program someone wrote.
+ */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "qcl_internal.h"
+#include "qsim_platform.h"
+
+void qcl_set_error(qcl_error *err, uint32_t line, uint32_t column,
+                   const char *fmt, ...);
+
+/* The whole program: the arena that owns the tree, and the tree. */
+struct qcl_program {
+    qcl_arena arena;
+    qcl_node *body;     /* top-level statements, in order */
+    qcl_node *routines; /* declarations, hoisted so order of definition is free */
+    unsigned peak_qubits;
+};
+
+typedef struct {
+    const char *src;
+    const qcl_token *tok;
+    size_t n_tok;
+    size_t pos;
+    qcl_program *prog;
+    qcl_error *err;
+    int failed;
+} parser;
+
+/* -- helpers --------------------------------------------------------------- */
+
+static const qcl_token *cur(const parser *p)
+{
+    return &p->tok[p->pos];
+}
+
+static const qcl_token *bump(parser *p)
+{
+    const qcl_token *t = &p->tok[p->pos];
+    if (p->pos + 1u < p->n_tok) {
+        p->pos++;
+    }
+    return t;
+}
+
+static int at(const parser *p, int kind)
+{
+    return p->tok[p->pos].kind == kind;
+}
+
+static int accept(parser *p, int kind)
+{
+    if (at(p, kind)) {
+        (void)bump(p);
+        return 1;
+    }
+    return 0;
+}
+
+static void *fail(parser *p, const qcl_token *t, const char *fmt, ...)
+{
+    char buf[QCL_ERROR_LEN];
+    va_list ap;
+
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+
+    if (!p->failed) { /* the first error is the informative one */
+        qcl_set_error(p->err, t != NULL ? t->line : 0u,
+                      t != NULL ? t->column : 0u, "%s", buf);
+        p->failed = 1;
+    }
+    return NULL;
+}
+
+static int expect(parser *p, int kind, const char *context)
+{
+    if (accept(p, kind)) {
+        return 1;
+    }
+    (void)fail(p, cur(p), "expected %s %s, found %s", qcl_token_name(kind),
+               context, qcl_token_name(cur(p)->kind));
+    return 0;
+}
+
+static qcl_node *node(parser *p, int kind, const qcl_token *at_tok)
+{
+    qcl_node *n = qcl_arena_alloc(&p->prog->arena, sizeof *n);
+    if (n == NULL) {
+        return fail(p, at_tok, "out of memory");
+    }
+    n->kind = (uint8_t)kind;
+    n->line = at_tok != NULL ? at_tok->line : 0u;
+    n->column = at_tok != NULL ? at_tok->column : 0u;
+    return n;
+}
+
+static const char *intern(parser *p, const qcl_token *t)
+{
+    if ((size_t)t->len + 1u > QCL_MAX_NAME) {
+        (void)fail(p, t, "name is longer than %d characters", QCL_MAX_NAME - 1);
+        return NULL;
+    }
+    return qcl_arena_strndup(&p->prog->arena, p->src + t->start, t->len);
+}
+
+/* -- types ----------------------------------------------------------------- */
+
+static int type_of_token(int kind, qcl_type *out)
+{
+    switch (kind) {
+    case T_KW_INT:       *out = TY_INT;       return 1;
+    case T_KW_REAL:      *out = TY_REAL;      return 1;
+    case T_KW_BOOLEAN:   *out = TY_BOOLEAN;   return 1;
+    case T_KW_STRING:    *out = TY_STRING;    return 1;
+    case T_KW_QUREG:     *out = TY_QUREG;     return 1;
+    case T_KW_QUVOID:    *out = TY_QUVOID;    return 1;
+    case T_KW_QUCONST:   *out = TY_QUCONST;   return 1;
+    case T_KW_QUSCRATCH: *out = TY_QUSCRATCH; return 1;
+    default:             return 0;
+    }
+}
+
+/* -- expressions ----------------------------------------------------------- */
+
+static qcl_node *parse_expr(parser *p);
+static qcl_node *parse_statement(parser *p);
+
+static qcl_node *parse_primary(parser *p)
+{
+    const qcl_token *t = cur(p);
+
+    switch (t->kind) {
+    case T_INT: {
+        (void)bump(p);
+        qcl_node *n = node(p, N_INT, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        char buf[32];
+        if ((size_t)t->len >= sizeof buf) {
+            return fail(p, t, "integer literal is too long");
+        }
+        memcpy(buf, p->src + t->start, t->len);
+        buf[t->len] = '\0';
+        n->ival = strtoll(buf, NULL, 10);
+        return n;
+    }
+    case T_REAL: {
+        (void)bump(p);
+        qcl_node *n = node(p, N_REAL, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        char buf[64];
+        if ((size_t)t->len >= sizeof buf) {
+            return fail(p, t, "numeric literal is too long");
+        }
+        memcpy(buf, p->src + t->start, t->len);
+        buf[t->len] = '\0';
+        n->rval = QS_STRTOR(buf, NULL);
+        return n;
+    }
+    case T_STRING: {
+        (void)bump(p);
+        qcl_node *n = node(p, N_STRING, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        /* The token spans the quotes. */
+        n->text = qcl_arena_strndup(&p->prog->arena, p->src + t->start + 1u,
+                                    t->len - 2u);
+        return n;
+    }
+    case T_KW_TRUE:
+    case T_KW_FALSE: {
+        (void)bump(p);
+        qcl_node *n = node(p, N_BOOL, t);
+        if (n != NULL) {
+            n->ival = t->kind == T_KW_TRUE ? 1 : 0;
+        }
+        return n;
+    }
+    case T_LPAREN: {
+        (void)bump(p);
+        qcl_node *inner = parse_expr(p);
+        if (inner == NULL || !expect(p, T_RPAREN, "after a parenthesised "
+                                                  "expression")) {
+            return NULL;
+        }
+        return inner;
+    }
+    case T_IDENT: {
+        (void)bump(p);
+        qcl_node *n = node(p, N_IDENT, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->text = intern(p, t);
+        return n->text == NULL ? NULL : n;
+    }
+    default:
+        break;
+    }
+
+    return fail(p, t, "expected a value, found %s", qcl_token_name(t->kind));
+}
+
+/* Calls and register slicing, both of which bind tighter than any operator. */
+static qcl_node *parse_postfix(parser *p)
+{
+    qcl_node *n = parse_primary(p);
+
+    while (n != NULL) {
+        const qcl_token *t = cur(p);
+
+        if (at(p, T_LPAREN) && n->kind == N_IDENT) {
+            (void)bump(p);
+            qcl_node *call = node(p, N_CALL, t);
+            if (call == NULL) {
+                return NULL;
+            }
+            call->text = n->text;
+
+            qcl_node **tail = &call->list;
+            if (!at(p, T_RPAREN)) {
+                do {
+                    qcl_node *arg = parse_expr(p);
+                    if (arg == NULL) {
+                        return NULL;
+                    }
+                    *tail = arg;
+                    tail = &arg->next;
+                } while (accept(p, T_COMMA));
+            }
+            if (!expect(p, T_RPAREN, "after the arguments")) {
+                return NULL;
+            }
+            n = call;
+            continue;
+        }
+
+        if (at(p, T_LBRACKET)) {
+            (void)bump(p);
+            qcl_node *index = node(p, N_INDEX, t);
+            if (index == NULL) {
+                return NULL;
+            }
+            index->a = n;
+            index->b = parse_expr(p);
+            if (index->b == NULL) {
+                return NULL;
+            }
+            if (accept(p, T_DOTDOT)) {
+                index->c = parse_expr(p);
+                if (index->c == NULL) {
+                    return NULL;
+                }
+            }
+            if (!expect(p, T_RBRACKET, "after an index")) {
+                return NULL;
+            }
+            n = index;
+            continue;
+        }
+
+        break;
+    }
+    return n;
+}
+
+static qcl_node *parse_unary_power(parser *p);
+
+/* Right associative, and tighter than unary minus, so -2^2 is -(2^2). */
+static qcl_node *parse_power(parser *p)
+{
+    qcl_node *base = parse_postfix(p);
+    if (base == NULL) {
+        return NULL;
+    }
+
+    const qcl_token *t = cur(p);
+    if (accept(p, T_CARET)) {
+        qcl_node *n = node(p, N_BINARY, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->subkind = T_CARET;
+        n->a = base;
+        /* The exponent is parsed by the level *above* this one, which is what
+         * makes ^ right associative: 2^3^2 is 2^(3^2), and -2^2 is -(2^2). */
+        n->b = parse_unary_power(p);
+        return n->b == NULL ? NULL : n;
+    }
+    return base;
+}
+
+static qcl_node *parse_unary_power(parser *p)
+{
+    const qcl_token *t = cur(p);
+
+    if (accept(p, T_MINUS)) {
+        qcl_node *n = node(p, N_UNARY, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->subkind = T_MINUS;
+        n->a = parse_unary_power(p);
+        return n->a == NULL ? NULL : n;
+    }
+    if (accept(p, T_PLUS)) {
+        return parse_unary_power(p);
+    }
+    return parse_power(p);
+}
+
+/* One level of left-associative binary operators, given the set that binds at
+ * this level and the parser for the level below. */
+static qcl_node *parse_binary_level(parser *p, const int *ops, unsigned n_ops,
+                                    qcl_node *(*below)(parser *))
+{
+    qcl_node *lhs = below(p);
+
+    while (lhs != NULL) {
+        const qcl_token *t = cur(p);
+        unsigned matched = n_ops;
+
+        for (unsigned i = 0; i < n_ops; ++i) {
+            if (t->kind == ops[i]) {
+                matched = i;
+                break;
+            }
+        }
+        if (matched == n_ops) {
+            break;
+        }
+        (void)bump(p);
+
+        qcl_node *n = node(p, N_BINARY, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->subkind = (uint8_t)t->kind;
+        n->a = lhs;
+        n->b = below(p);
+        if (n->b == NULL) {
+            return NULL;
+        }
+        lhs = n;
+    }
+    return lhs;
+}
+
+static qcl_node *parse_mul(parser *p)
+{
+    static const int ops[] = {T_STAR, T_SLASH, T_PERCENT};
+    return parse_binary_level(p, ops, 3u, parse_unary_power);
+}
+
+static qcl_node *parse_add(parser *p)
+{
+    static const int ops[] = {T_PLUS, T_MINUS};
+    return parse_binary_level(p, ops, 2u, parse_mul);
+}
+
+static qcl_node *parse_concat(parser *p)
+{
+    static const int ops[] = {T_AMP};
+    return parse_binary_level(p, ops, 1u, parse_add);
+}
+
+static qcl_node *parse_compare(parser *p)
+{
+    static const int ops[] = {T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE};
+    return parse_binary_level(p, ops, 6u, parse_concat);
+}
+
+static qcl_node *parse_not(parser *p)
+{
+    const qcl_token *t = cur(p);
+
+    if (accept(p, T_KW_NOT)) {
+        qcl_node *n = node(p, N_UNARY, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->subkind = T_KW_NOT;
+        n->a = parse_not(p);
+        return n->a == NULL ? NULL : n;
+    }
+    return parse_compare(p);
+}
+
+static qcl_node *parse_and(parser *p)
+{
+    static const int ops[] = {T_KW_AND};
+    return parse_binary_level(p, ops, 1u, parse_not);
+}
+
+static qcl_node *parse_expr(parser *p)
+{
+    static const int ops[] = {T_KW_OR};
+    return parse_binary_level(p, ops, 1u, parse_and);
+}
+
+/* -- statements ------------------------------------------------------------ */
+
+static qcl_node *parse_block(parser *p)
+{
+    const qcl_token *open = cur(p);
+    if (!expect(p, T_LBRACE, "to open a block")) {
+        return NULL;
+    }
+
+    qcl_node *block = node(p, N_BLOCK, open);
+    if (block == NULL) {
+        return NULL;
+    }
+
+    qcl_node **tail = &block->list;
+    while (!at(p, T_RBRACE)) {
+        if (at(p, T_EOF)) {
+            return fail(p, open, "block is never closed");
+        }
+        qcl_node *stmt = parse_statement(p);
+        if (stmt == NULL) {
+            return NULL;
+        }
+        *tail = stmt;
+        tail = &stmt->next;
+    }
+    (void)bump(p); /* '}' */
+    return block;
+}
+
+/* A block, or a single statement where the grammar allows one. */
+static qcl_node *parse_body(parser *p)
+{
+    return at(p, T_LBRACE) ? parse_block(p) : parse_statement(p);
+}
+
+static qcl_node *parse_declaration(parser *p, qcl_type type, int is_const)
+{
+    const qcl_token *name = cur(p);
+    if (!at(p, T_IDENT)) {
+        return fail(p, name, "expected a name after a type, found %s",
+                    qcl_token_name(name->kind));
+    }
+    (void)bump(p);
+
+    qcl_node *n = node(p, N_DECL, name);
+    if (n == NULL) {
+        return NULL;
+    }
+    n->subkind = (uint8_t)type;
+    n->ival = is_const;
+    n->text = intern(p, name);
+    if (n->text == NULL) {
+        return NULL;
+    }
+
+    /* `qureg q[4]` allocates; the size is an expression so that a routine can
+     * size a scratch register from its arguments. */
+    if (accept(p, T_LBRACKET)) {
+        n->a = parse_expr(p);
+        if (n->a == NULL || !expect(p, T_RBRACKET, "after a register size")) {
+            return NULL;
+        }
+    }
+    if (accept(p, T_ASSIGN)) {
+        n->b = parse_expr(p);
+        if (n->b == NULL) {
+            return NULL;
+        }
+    }
+    if (n->a == NULL && n->b == NULL && type == TY_QUREG) {
+        return fail(p, name, "a quantum register needs either a size or a value "
+                             "to alias");
+    }
+    return expect(p, T_SEMI, "after a declaration") ? n : NULL;
+}
+
+static qcl_node *parse_call_statement(parser *p, int inverse)
+{
+    const qcl_token *t = cur(p);
+    qcl_node *call = parse_postfix(p);
+
+    if (call == NULL) {
+        return NULL;
+    }
+    if (call->kind != N_CALL) {
+        return fail(p, t, "expected a call");
+    }
+
+    qcl_node *stmt = node(p, inverse ? N_INVERSE : N_CALL_STMT, t);
+    if (stmt == NULL) {
+        return NULL;
+    }
+    stmt->a = call;
+    return expect(p, T_SEMI, "after a call") ? stmt : NULL;
+}
+
+static qcl_node *parse_statement(parser *p)
+{
+    const qcl_token *t = cur(p);
+    qcl_type type;
+
+    if (at(p, T_LBRACE)) {
+        return parse_block(p);
+    }
+    if (accept(p, T_SEMI)) {
+        qcl_node *n = node(p, N_BLOCK, t); /* an empty statement */
+        return n;
+    }
+
+    if (type_of_token(t->kind, &type)) {
+        (void)bump(p);
+        return parse_declaration(p, type, 0);
+    }
+    if (accept(p, T_KW_CONST)) {
+        if (!type_of_token(cur(p)->kind, &type)) {
+            return fail(p, cur(p), "expected a type after 'const'");
+        }
+        (void)bump(p);
+        return parse_declaration(p, type, 1);
+    }
+
+    if (accept(p, T_KW_IF)) {
+        qcl_node *n = node(p, N_IF, t);
+        if (n == NULL || !expect(p, T_LPAREN, "after 'if'")) {
+            return NULL;
+        }
+        n->a = parse_expr(p);
+        if (n->a == NULL || !expect(p, T_RPAREN, "after a condition")) {
+            return NULL;
+        }
+        n->b = parse_body(p);
+        if (n->b == NULL) {
+            return NULL;
+        }
+        if (accept(p, T_KW_ELSE)) {
+            n->c = parse_body(p);
+            if (n->c == NULL) {
+                return NULL;
+            }
+        }
+        return n;
+    }
+
+    if (accept(p, T_KW_FOR)) {
+        qcl_node *n = node(p, N_FOR, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        const qcl_token *var = cur(p);
+        if (!at(p, T_IDENT)) {
+            return fail(p, var, "expected a loop variable after 'for'");
+        }
+        (void)bump(p);
+        n->text = intern(p, var);
+        if (n->text == NULL || !expect(p, T_ASSIGN, "after the loop variable")) {
+            return NULL;
+        }
+        n->a = parse_expr(p);
+        if (n->a == NULL || !expect(p, T_KW_TO, "after the initial value")) {
+            return NULL;
+        }
+        n->b = parse_expr(p);
+        if (n->b == NULL) {
+            return NULL;
+        }
+        if (accept(p, T_KW_STEP)) {
+            n->c = parse_expr(p);
+            if (n->c == NULL) {
+                return NULL;
+            }
+        }
+        n->list = parse_body(p);
+        return n->list == NULL ? NULL : n;
+    }
+
+    if (accept(p, T_KW_WHILE) || accept(p, T_KW_UNTIL)) {
+        const int until = t->kind == T_KW_UNTIL;
+        qcl_node *n = node(p, until ? N_UNTIL : N_WHILE, t);
+        if (n == NULL || !expect(p, T_LPAREN, "after the keyword")) {
+            return NULL;
+        }
+        n->a = parse_expr(p);
+        if (n->a == NULL || !expect(p, T_RPAREN, "after a condition")) {
+            return NULL;
+        }
+        n->list = parse_body(p);
+        return n->list == NULL ? NULL : n;
+    }
+
+    if (accept(p, T_KW_PRINT) || accept(p, T_KW_DUMP)) {
+        qcl_node *n = node(p, t->kind == T_KW_PRINT ? N_PRINT : N_DUMP, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        if (!at(p, T_SEMI)) {
+            qcl_node **tail = &n->list;
+            do {
+                qcl_node *e = parse_expr(p);
+                if (e == NULL) {
+                    return NULL;
+                }
+                *tail = e;
+                tail = &e->next;
+            } while (accept(p, T_COMMA));
+        }
+        return expect(p, T_SEMI, "after the statement") ? n : NULL;
+    }
+
+    if (accept(p, T_KW_MEASURE)) {
+        qcl_node *n = node(p, N_MEASURE, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->a = parse_expr(p);
+        if (n->a == NULL) {
+            return NULL;
+        }
+        if (accept(p, T_COMMA)) {
+            const qcl_token *var = cur(p);
+            if (!at(p, T_IDENT)) {
+                return fail(p, var, "expected a variable to measure into");
+            }
+            (void)bump(p);
+            n->text = intern(p, var);
+            if (n->text == NULL) {
+                return NULL;
+            }
+        }
+        return expect(p, T_SEMI, "after a measurement") ? n : NULL;
+    }
+
+    if (accept(p, T_KW_RESET)) {
+        qcl_node *n = node(p, N_RESET, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        if (!at(p, T_SEMI)) {
+            n->a = parse_expr(p);
+            if (n->a == NULL) {
+                return NULL;
+            }
+        }
+        return expect(p, T_SEMI, "after 'reset'") ? n : NULL;
+    }
+
+    if (accept(p, T_KW_RETURN)) {
+        qcl_node *n = node(p, N_RETURN, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        if (!at(p, T_SEMI)) {
+            n->a = parse_expr(p);
+            if (n->a == NULL) {
+                return NULL;
+            }
+        }
+        return expect(p, T_SEMI, "after 'return'") ? n : NULL;
+    }
+
+    if (accept(p, T_BANG)) {
+        return parse_call_statement(p, 1);
+    }
+
+    /* What is left starts with a name: an assignment or a call. */
+    if (at(p, T_IDENT)) {
+        if (p->tok[p->pos + 1u].kind == T_ASSIGN) {
+            const qcl_token *name = bump(p);
+            (void)bump(p); /* '=' */
+
+            qcl_node *n = node(p, N_ASSIGN, name);
+            if (n == NULL) {
+                return NULL;
+            }
+            n->text = intern(p, name);
+            if (n->text == NULL) {
+                return NULL;
+            }
+            n->a = parse_expr(p);
+            if (n->a == NULL) {
+                return NULL;
+            }
+            return expect(p, T_SEMI, "after an assignment") ? n : NULL;
+        }
+        return parse_call_statement(p, 0);
+    }
+
+    return fail(p, t, "expected a statement, found %s", qcl_token_name(t->kind));
+}
+
+/* -- routines -------------------------------------------------------------- */
+
+static qcl_node *parse_routine(parser *p, qcl_routine_kind kind,
+                               qcl_type return_type, int has_return)
+{
+    const qcl_token *name = cur(p);
+    if (!at(p, T_IDENT)) {
+        return fail(p, name, "expected a routine name");
+    }
+    (void)bump(p);
+
+    qcl_node *n = node(p, N_ROUTINE, name);
+    if (n == NULL) {
+        return NULL;
+    }
+    n->subkind = (uint8_t)kind;
+    n->ival = has_return ? (int64_t)return_type : -1;
+    n->text = intern(p, name);
+    if (n->text == NULL || !expect(p, T_LPAREN, "after the routine name")) {
+        return NULL;
+    }
+
+    qcl_node **tail = &n->list;
+    if (!at(p, T_RPAREN)) {
+        do {
+            qcl_type type;
+            if (!type_of_token(cur(p)->kind, &type)) {
+                return fail(p, cur(p), "expected a parameter type, found %s",
+                            qcl_token_name(cur(p)->kind));
+            }
+            (void)bump(p);
+
+            const qcl_token *pname = cur(p);
+            if (!at(p, T_IDENT)) {
+                return fail(p, pname, "expected a parameter name");
+            }
+            (void)bump(p);
+
+            qcl_node *param = node(p, N_DECL, pname);
+            if (param == NULL) {
+                return NULL;
+            }
+            param->subkind = (uint8_t)type;
+            param->text = intern(p, pname);
+            if (param->text == NULL) {
+                return NULL;
+            }
+            *tail = param;
+            tail = &param->next;
+        } while (accept(p, T_COMMA));
+    }
+    if (!expect(p, T_RPAREN, "after the parameters")) {
+        return NULL;
+    }
+
+    n->a = parse_block(p);
+    return n->a == NULL ? NULL : n;
+}
+
+/* -- the driver ------------------------------------------------------------ */
+
+static int parse_program(parser *p)
+{
+    qcl_node **body_tail = &p->prog->body;
+    qcl_node **routine_tail = &p->prog->routines;
+
+    while (!at(p, T_EOF)) {
+        const qcl_token *t = cur(p);
+        qcl_node *n = NULL;
+        qcl_type type;
+
+        if (accept(p, T_KW_PROCEDURE)) {
+            n = parse_routine(p, R_PROCEDURE, TY_INT, 0);
+        } else if (accept(p, T_KW_OPERATOR)) {
+            n = parse_routine(p, R_OPERATOR, TY_INT, 0);
+        } else if (accept(p, T_KW_QUFUNCT)) {
+            n = parse_routine(p, R_QUFUNCT, TY_INT, 0);
+        } else if (type_of_token(t->kind, &type)
+                   && p->tok[p->pos + 1u].kind == T_KW_FUNCTION) {
+            (void)bump(p); /* the return type */
+            (void)bump(p); /* 'function' */
+            n = parse_routine(p, R_FUNCTION, type, 1);
+        } else {
+            n = parse_statement(p);
+            if (n == NULL) {
+                return 0;
+            }
+            *body_tail = n;
+            body_tail = &n->next;
+            continue;
+        }
+
+        if (n == NULL) {
+            return 0;
+        }
+        *routine_tail = n;
+        routine_tail = &n->next;
+    }
+    return 1;
+}
+
+qcl_program *qcl_parse(const char *text, size_t len, qcl_error *err)
+{
+    assert(text != NULL || len == 0u);
+
+    if (err != NULL) {
+        err->line = 0;
+        err->column = 0;
+        err->message[0] = '\0';
+    }
+
+    const size_t n_tok = qcl_lex(text, len, NULL, 0u, err);
+    if (n_tok == 0u) {
+        return NULL;
+    }
+
+    qcl_token *tok = qsim_plat_alloc(n_tok * sizeof *tok, QSIM_MEM_AUTO);
+    qcl_program *prog = qsim_plat_alloc(sizeof *prog, QSIM_MEM_FAST);
+    if (tok == NULL || prog == NULL) {
+        qsim_plat_free(tok);
+        qsim_plat_free(prog);
+        qcl_set_error(err, 0u, 0u, "out of memory");
+        return NULL;
+    }
+    memset(prog, 0, sizeof *prog);
+    (void)qcl_lex(text, len, tok, n_tok, err);
+
+    parser p;
+    memset(&p, 0, sizeof p);
+    p.src = text;
+    p.tok = tok;
+    p.n_tok = n_tok;
+    p.prog = prog;
+    p.err = err;
+
+    const int ok = parse_program(&p);
+    qsim_plat_free(tok);
+
+    if (!ok) {
+        qcl_arena_release(&prog->arena);
+        qsim_plat_free(prog);
+        return NULL;
+    }
+    return prog;
+}
+
+void qcl_free(qcl_program *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    qcl_arena_release(&p->arena);
+    qsim_plat_free(p);
+}
+
+unsigned qcl_peak_qubits(const qcl_program *p)
+{
+    assert(p != NULL);
+    return p->peak_qubits;
+}

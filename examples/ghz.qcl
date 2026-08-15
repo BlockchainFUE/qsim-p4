@@ -1,0 +1,20 @@
+// ghz.qcl - the GHZ state, and what measuring it looks like.
+//
+// The point of the language over a circuit file: the entangling chain is a
+// loop, so the same four lines make a GHZ state of any width.
+
+procedure ghz(qureg r) {
+  H(r[0]);
+  for i = 0 to 4 { CNot(r[i + 1], r[i]); }
+}
+
+qureg q[6];
+int m = 0;
+
+ghz(q);
+print "prepared a 6-qubit GHZ state";
+dump;
+
+measure q, m;
+print "measured", m;
+print "every qubit agreed:", m == 0 or m == 63;
