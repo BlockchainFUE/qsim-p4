@@ -152,7 +152,19 @@ static const struct {
     {"dump", T_KW_DUMP},         {"measure", T_KW_MEASURE},
     {"reset", T_KW_RESET},       {"and", T_KW_AND},
     {"or", T_KW_OR},             {"not", T_KW_NOT},
-    {"true", T_KW_TRUE},         {"false", T_KW_FALSE}
+    {"true", T_KW_TRUE},         {"false", T_KW_FALSE},
+    {"cond", T_KW_COND},         {"extern", T_KW_EXTERN},
+    {"set", T_KW_SET},           {"include", T_KW_INCLUDE},
+    {"complex", T_KW_COMPLEX},   {"vector", T_KW_VECTOR},
+    {"matrix", T_KW_MATRIX},     {"tensor", T_KW_TENSOR},
+    {"mod", T_KW_MOD},           {"xor", T_KW_XOR},
+    {"exit", T_KW_EXIT},         {"break", T_KW_BREAK},
+    {"input", T_KW_INPUT},       {"qucond", T_KW_QUCOND},
+    /* Statements that drive the interpreter rather than the computation. They
+     * are parsed and skipped, so a file using them still loads. */
+    {"list", T_KW_DIRECTIVE},    {"plot", T_KW_DIRECTIVE},
+    {"load", T_KW_DIRECTIVE},    {"save", T_KW_DIRECTIVE},
+    {"shell", T_KW_DIRECTIVE}
 };
 
 #define N_KEYWORDS (sizeof KEYWORDS / sizeof KEYWORDS[0])
@@ -278,8 +290,20 @@ size_t qcl_lex(const char *src, size_t len, qcl_token *out, size_t cap,
             while (j < len && is_ident(src[j])) {
                 j++;
             }
-            emit(&lx, keyword_or_ident(src + lx.i, j - lx.i), lx.i, j - lx.i,
-                 lx.line, lx.column);
+            uint8_t kind = keyword_or_ident(src + lx.i, j - lx.i);
+
+            /*
+             * `set` is a keyword only when a space follows it, which is the
+             * rule Oemer's own lexer uses - his is a start condition matching
+             * "set"[ \t]+. It matters: his library declares `qufunct set(int
+             * n, qureg q)`, and a language where a command name cannot also be
+             * a routine name would reject its own standard library.
+             */
+            if (kind == T_KW_SET && !(j < len && (src[j] == ' ' || src[j] == '\t'))) {
+                kind = T_IDENT;
+            }
+
+            emit(&lx, kind, lx.i, j - lx.i, lx.line, lx.column);
             take(&lx, j - lx.i);
             continue;
         }
@@ -345,6 +369,7 @@ size_t qcl_lex(const char *src, size_t len, qcl_token *out, size_t cap,
         case '%': punct(&lx, T_PERCENT, 1u); continue;
         case '^': punct(&lx, T_CARET, 1u); continue;
         case '&': punct(&lx, T_AMP, 1u); continue;
+        case '#': punct(&lx, T_HASH, 1u); continue;
         case '!':
             if (lx.i + 1u < len && src[lx.i + 1u] == '=') {
                 punct(&lx, T_NE, 2u);
@@ -372,10 +397,22 @@ size_t qcl_lex(const char *src, size_t len, qcl_token *out, size_t cap,
         case '}': punct(&lx, T_RBRACE, 1u); continue;
         case ',': punct(&lx, T_COMMA, 1u); continue;
         case ';': punct(&lx, T_SEMI, 1u); continue;
-        case ':': punct(&lx, T_COLON, 1u); continue;
+        /*
+         * The four ways QCL writes a subregister, from its own lexer: `:` and
+         * `..` give the first and the last, `::` and `\\` give the first and how
+         * many. Two spellings each, and the pairs mean different things - which
+         * is exactly the sort of detail that is invisible until somebody else's
+         * code is run through the parser.
+         */
+        case ':':
+            punct(&lx, lx.i + 1u < len && src[lx.i + 1u] == ':' ? T_RANGE_LEN
+                                                                : T_RANGE_END,
+                  lx.i + 1u < len && src[lx.i + 1u] == ':' ? 2u : 1u);
+            continue;
+        case '\\': punct(&lx, T_RANGE_LEN, 1u); continue;
         case '.':
             if (lx.i + 1u < len && src[lx.i + 1u] == '.') {
-                punct(&lx, T_DOTDOT, 2u);
+                punct(&lx, T_RANGE_END, 2u);
                 continue;
             }
             break;
@@ -413,6 +450,7 @@ const char *qcl_token_name(int kind)
     case T_GT:       return "'>'";
     case T_GE:       return "'>='";
     case T_AMP:      return "'&'";
+    case T_HASH:     return "'#'";
     case T_BANG:     return "'!'";
     case T_LPAREN:   return "'('";
     case T_RPAREN:   return "')'";
@@ -422,8 +460,8 @@ const char *qcl_token_name(int kind)
     case T_RBRACE:   return "'}'";
     case T_COMMA:    return "','";
     case T_SEMI:     return "';'";
-    case T_COLON:    return "':'";
-    case T_DOTDOT:   return "'..'";
+    case T_RANGE_END: return "':' or '..'";
+    case T_RANGE_LEN: return "'::' or '\\'";
     default:         return "a keyword";
     }
 }

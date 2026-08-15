@@ -277,6 +277,18 @@ foreach(exe test_qasm_circuits test_qasm_circuits_f64 test_shor test_shor_f64)
 endforeach()
 
 # ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+#
+# qcl_check runs a .qcl file through the parser and says what happened, so that
+# the interpreter can be pointed at somebody else's QCL - which is the only way
+# to find out what the language actually is rather than what our tests assume.
+
+add_executable(qcl_check tools/qcl_check.c)
+target_link_libraries(qcl_check PRIVATE qcl)
+target_compile_options(qcl_check PRIVATE ${QSIM_TEST_WARNINGS})
+
+# ---------------------------------------------------------------------------
 # Error study
 # ---------------------------------------------------------------------------
 #
@@ -345,6 +357,14 @@ add_test(NAME qiskit_compare
          COMMAND "${QSIM_BASH}" "${QSIM_ROOT}/tools/qiskit_compare.sh"
                  "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(qiskit_compare PROPERTIES SKIP_RETURN_CODE 77)
+
+# Oemer's own QCL library through this parser, which is the only measure of the
+# language that is not self-referential. Skips where the distribution is not
+# unpacked next to this repository.
+add_test(NAME qcl_coverage
+         COMMAND "${QSIM_BASH}" "${QSIM_ROOT}/tools/qcl_coverage.sh" ""
+                 "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(qcl_coverage PROPERTIES SKIP_RETURN_CODE 77)
 
 # Layer 2 of the no-double defence, run as an ordinary test so a violation fails
 # the same command developers already run.

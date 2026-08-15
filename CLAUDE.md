@@ -600,6 +600,42 @@ Divergences from Oemer's QCL, all of them deliberate:
 - **A routine sees its arguments and nothing else.** QCL is more permissive about globals; a
   routine whose behaviour can be read off its own text is worth more here than compatibility.
 
+### Measured against Oemer's own library
+
+```sh
+tools/qcl_coverage.sh              # ../QCL/qcl-0.6.7/lib by default
+build/qcl_check --run FILE...      # one file at a time, with the first error
+```
+
+A language implementation that has only ever seen its own tests knows nothing about the
+language it claims to implement. Pointed at the reference distribution's library, this parser
+went from **0 of 10 files to 9 of 10**, 7 of which also run. `linalg.qcl` is the one left, and
+it needs complex vectors, matrices and rank-3 tensors - a type system, not a syntax gap.
+
+Everything below was found that way, by running somebody else's code, and none of it would
+have been found by writing more tests of our own:
+
+| what the corpus said | what this parser had |
+|---|---|
+| `#q` is the length of a register | nothing - and it appears in the first line of code of seven files |
+| a function is `int f(int n) { }` | an invented `int function f(...)`, with a keyword QCL does not have |
+| `const n = #q;` has no type | a type was required |
+| `q[a..b]` and `q[a:b]` give first and last; `q[a::n]` and `q[a\n]` give first and *how many* | only `..`, and no idea the other three existed |
+| `if (a or b) and c {` has no delimiting parentheses | a leading `(` was eaten as one, so the condition ended in the wrong place |
+| `set` is a keyword only when a space follows it | a keyword always, which rejects the library's own `qufunct set(int n, qureg q)` |
+| `cond` is a *value* inside a conditional routine: the qubits it is conditioned on | a keyword with no meaning |
+| `mod`, `xor`, `exit`, `break`, `int(x)`, `bit(n,i)`, `random()` | absent |
+
+The one that matters most is the fifth. `if (a or b) and c` parsed as a condition of `a or b`
+followed by rubbish, which is a bug that produces a *plausible parse of a different program* -
+and no test written against this parser's own idea of the grammar would ever have produced
+that line.
+
+Still unsupported, and refused by name rather than by syntax error: `complex` and the vector,
+matrix and tensor shapes; `include`, which is parsed and skipped, so a file that needs another
+must be given to `qcl_check` alongside it; `extern` declarations, skipped so that calling one
+reports an unknown routine rather than an empty body.
+
 ### The representation everything rests on
 
 The interpreter does not apply gates. It *emits* operations, each one a 2x2 matrix, a target

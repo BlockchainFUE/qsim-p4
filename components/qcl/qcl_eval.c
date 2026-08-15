@@ -35,6 +35,7 @@
 #include <string.h>
 
 #include "qcl_internal.h"
+#include "qsim_rng.h"
 #include "qsim_platform.h"
 
 void qcl_set_error(qcl_error *err, uint32_t line, uint32_t column,
@@ -132,7 +133,7 @@ typedef struct {
     size_t log_mark;
 } symbol;
 
-typedef enum { FLOW_NORMAL, FLOW_RETURN, FLOW_ERROR } flow;
+typedef enum { FLOW_NORMAL, FLOW_RETURN, FLOW_BREAK, FLOW_ERROR } flow;
 
 typedef struct {
     qcl_program *prog;
@@ -181,6 +182,14 @@ typedef struct {
     /* The kind of routine being run, so that an operator can be stopped from
      * measuring rather than silently becoming non-unitary. */
     int routine_kind;
+
+    /* random() draws from here rather than from the register's stream, so that
+     * a program's classical coin flips do not depend on how many qubits it
+     * measured. Seeded fixed, because a simulator that is irreproducible by
+     * default is hard to debug - qcl_run's caller can reseed the register but
+     * this one is the language's own. */
+    qsim_rng rng;
+    int rng_ready;
 } interp;
 
 static flow fail_at(interp *in, const qcl_node *n, const char *fmt, ...)
@@ -563,6 +572,16 @@ static flow eval_index(interp *in, const qcl_node *n, qcl_value *out)
     if (from.kind != V_INT || to.kind != V_INT) {
         return fail_at(in, n, "a register index must be an integer");
     }
+
+    /* `q[a::n]` and `q[a\\n]` say how many rather than where it ends. */
+    if (n->subkind == T_RANGE_LEN) {
+        if (to.i < 1) {
+            return fail_at(in, n, "a subregister of %lld qubits is empty",
+                           (long long)to.i);
+        }
+        to.i = from.i + to.i - 1;
+    }
+
     if (from.i < 0 || to.i < from.i || (unsigned)to.i >= base.q.n) {
         return fail_at(in, n,
                        "index %lld..%lld is outside a register of %u qubits",
@@ -610,6 +629,12 @@ static flow eval_binary(interp *in, const qcl_node *n, qcl_value *out)
 
     /* `and` and `or` short-circuit, which is worth having for `if (n > 0 and
      * v[n] == 1)` to be writable at all. */
+    if (n->subkind == T_COMMA) {
+        value_dispose(&a);
+        return fail_at(in, n, "complex values are not supported: the kernel has "
+                              "no complex arithmetic to back them");
+    }
+
     if (n->subkind == T_KW_AND || n->subkind == T_KW_OR) {
         const int left = truthy(&a);
         value_dispose(&a);
@@ -704,9 +729,13 @@ static flow eval_binary(interp *in, const qcl_node *n, qcl_value *out)
             *out = value_real(x / y);
         }
         return FLOW_NORMAL;
+    case T_KW_XOR:
+        *out = value_bool(truthy(&a) != truthy(&b));
+        return FLOW_NORMAL;
+    case T_KW_MOD:
     case T_PERCENT:
         if (!both_int) {
-            return fail_at(in, n, "'%%' needs two integers");
+            return fail_at(in, n, "'mod' needs two integers");
         }
         if (b.i == 0) {
             return fail_at(in, n, "division by zero");
@@ -754,7 +783,10 @@ static const struct {
 } FUNCTIONS[] = {
     {"sin", 1u}, {"cos", 1u}, {"tan", 1u}, {"exp", 1u}, {"log", 1u},
     {"sqrt", 1u}, {"abs", 1u}, {"floor", 1u}, {"ceil", 1u}, {"max", 2u},
-    {"min", 2u}, {"pow", 2u}
+    {"min", 2u}, {"pow", 2u},
+    /* Conversions, which QCL writes as the type applied to a value. */
+    {"int", 1u}, {"real", 1u}, {"boolean", 1u}, {"bit", 2u},
+    {"random", 0u}
 };
 
 #define N_FUNCTIONS (sizeof FUNCTIONS / sizeof FUNCTIONS[0])
@@ -767,9 +799,22 @@ static flow call_builtin_function(interp *in, const qcl_node *n, unsigned which,
         return fail_at(in, n, "%s takes %u argument(s), %u given",
                        FUNCTIONS[which].name, FUNCTIONS[which].arity, n_args);
     }
-    for (unsigned i = 0; i < n_args; ++i) {
-        if (!is_number(&args[i])) {
-            return fail_at(in, n, "%s needs numbers", FUNCTIONS[which].name);
+
+    if (strcmp(FUNCTIONS[which].name, "random") == 0) {
+        if (!in->rng_ready) {
+            qsim_rng_seed(&in->rng, UINT64_C(0x9e3779b97f4a7c15),
+                          QSIM_RNG_DEFAULT_STREAM);
+            in->rng_ready = 1;
+        }
+        *out = value_real(qsim_rng_next_unit(&in->rng));
+        return FLOW_NORMAL;
+    }
+    /* boolean() takes anything truthy; everything else needs numbers. */
+    if (strcmp(FUNCTIONS[which].name, "boolean") != 0) {
+        for (unsigned i = 0; i < n_args; ++i) {
+            if (!is_number(&args[i])) {
+                return fail_at(in, n, "%s needs numbers", FUNCTIONS[which].name);
+            }
         }
     }
 
@@ -812,9 +857,22 @@ static flow call_builtin_function(interp *in, const qcl_node *n, unsigned which,
                    ? value_int(args[0].i < args[1].i ? args[0].i : args[1].i)
                    : value_real(x < y ? x : y);
         return FLOW_NORMAL;
-    default:
-        *out = value_real(QS_POW(x, y));
+    case 11: *out = value_real(QS_POW(x, y)); return FLOW_NORMAL;
+    case 12: /* int(v) */
+        *out = value_int(args[0].kind == V_INT ? args[0].i : (int64_t)x);
         return FLOW_NORMAL;
+    case 13: *out = value_real(x); return FLOW_NORMAL;
+    case 14: *out = value_bool(truthy(&args[0])); return FLOW_NORMAL;
+    default: {
+        /* bit(n, i): bit i of n, which Oemer's oracles use to walk a number. */
+        const int64_t index = args[1].kind == V_INT ? args[1].i : (int64_t)y;
+        if (index < 0 || index > 62) {
+            return fail_at(in, n, "bit index %lld is out of range",
+                           (long long)index);
+        }
+        *out = value_bool(((args[0].i >> index) & 1) != 0);
+        return FLOW_NORMAL;
+    }
     }
 }
 
@@ -1110,6 +1168,40 @@ static flow eval_expr(interp *in, const qcl_node *n, qcl_value *out)
             *out = value_real(QS_PI);
             return FLOW_NORMAL;
         }
+
+        /*
+         * `cond` names the qubits the routine is currently being conditioned
+         * on - QCL's implicit enable register, which is how one definition of
+         * Not serves as both NOT and CNOT. Here it is the ambient control mask
+         * read back as a register, which is the same thing said in this
+         * interpreter's terms.
+         */
+        if (strcmp(n->text, "cond") == 0) {
+            unsigned count = 0u;
+            for (unsigned q = 0; q < in->n_qubits; ++q) {
+                if ((in->controls & (UINT64_C(1) << q)) != 0u) {
+                    count++;
+                }
+            }
+            memset(out, 0, sizeof *out);
+            out->kind = V_QUREG;
+            out->q.n = count;
+            out->q.owned = 0;
+            if (count > 0u) {
+                out->q.qubits = qsim_plat_alloc(count * sizeof *out->q.qubits,
+                                                QSIM_MEM_FAST);
+                if (out->q.qubits == NULL) {
+                    return fail_at(in, n, "out of memory");
+                }
+                unsigned k = 0u;
+                for (unsigned q = 0; q < in->n_qubits; ++q) {
+                    if ((in->controls & (UINT64_C(1) << q)) != 0u) {
+                        out->q.qubits[k++] = q;
+                    }
+                }
+            }
+            return FLOW_NORMAL;
+        }
         const symbol *s = symbol_find(in, n->text);
         if (s == NULL) {
             return fail_at(in, n, "'%s' is not defined", n->text);
@@ -1136,6 +1228,15 @@ static flow eval_expr(interp *in, const qcl_node *n, qcl_value *out)
         }
         if (n->subkind == T_KW_NOT) {
             *out = value_bool(!truthy(&v));
+            value_dispose(&v);
+            return FLOW_NORMAL;
+        }
+        if (n->subkind == T_HASH) {
+            if (v.kind != V_QUREG) {
+                value_dispose(&v);
+                return fail_at(in, n, "'#' is the length of a quantum register");
+            }
+            *out = value_int((int64_t)v.q.n);
             value_dispose(&v);
             return FLOW_NORMAL;
         }
@@ -1245,6 +1346,10 @@ static flow exec_declaration(interp *in, const qcl_node *n)
         if (type == TY_REAL && value.kind == V_INT) {
             value = value_real((qs_real)value.i);
         }
+        if (type == TY_COMPLEX) {
+            return fail_at(in, n, "complex values are not supported: the kernel "
+                                  "has no complex arithmetic to back them");
+        }
     } else {
         switch (type) {
         case TY_INT:     value = value_int(0); break;
@@ -1289,6 +1394,11 @@ static flow exec_statement(interp *in, const qcl_node *n)
     case N_DECL: return exec_declaration(in, n);
 
     case N_ASSIGN: {
+        if (n->b != NULL) {
+            return fail_at(in, n, "assigning through a subscript needs the "
+                                  "vector and matrix types, which this "
+                                  "interpreter does not have");
+        }
         symbol *s = symbol_find(in, n->text);
         if (s == NULL) {
             return fail_at(in, n, "'%s' is not defined", n->text);
@@ -1383,6 +1493,9 @@ static flow exec_statement(interp *in, const qcl_node *n)
             loop->value = value_int(i);
 
             const flow f = exec_statement(in, n->list);
+            if (f == FLOW_BREAK) {
+                break;
+            }
             if (f != FLOW_NORMAL) {
                 scope_leave(in);
                 return f;
@@ -1412,6 +1525,9 @@ static flow exec_statement(interp *in, const qcl_node *n)
             }
 
             const flow f = exec_statement(in, n->list);
+            if (f == FLOW_BREAK) {
+                return FLOW_NORMAL;
+            }
             if (f != FLOW_NORMAL) {
                 return f;
             }
@@ -1569,6 +1685,24 @@ static flow exec_statement(interp *in, const qcl_node *n)
     }
 
     case N_CALL_STMT: return eval_call(in, n->a, NULL, 1);
+
+    case N_BREAK: return FLOW_BREAK;
+
+    case N_EXIT: {
+        /* QCL's exit stops the program with a message. It is not an error in
+         * the language's terms, but it is a program that did not finish, so it
+         * is reported as one rather than silently succeeding. */
+        char line[256] = "exit";
+        if (n->a != NULL) {
+            qcl_value v;
+            if (eval_expr(in, n->a, &v) == FLOW_ERROR) {
+                return FLOW_ERROR;
+            }
+            format_value(&v, line, sizeof line);
+            value_dispose(&v);
+        }
+        return fail_at(in, n, "%s", line);
+    }
 
     case N_INVERSE: {
         if (in->state == NULL) {

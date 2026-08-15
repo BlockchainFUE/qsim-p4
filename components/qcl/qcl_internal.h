@@ -38,9 +38,12 @@ typedef enum {
     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_CARET,
     T_ASSIGN, T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
     T_AMP,      /* & - register concatenation */
+    T_HASH,     /* # - the length of a register */
     T_BANG,     /* ! - inverse application, never logical negation in QCL */
     T_LPAREN, T_RPAREN, T_LBRACKET, T_RBRACKET, T_LBRACE, T_RBRACE,
-    T_COMMA, T_SEMI, T_COLON, T_DOTDOT,
+    T_COMMA, T_SEMI,
+    T_RANGE_END, /* `:` and `..` - a subregister given as first and last */
+    T_RANGE_LEN, /* `\\` and `::` - given as first and how many */
 
     /* keywords */
     T_KW_INT, T_KW_REAL, T_KW_BOOLEAN, T_KW_STRING, T_KW_QUREG,
@@ -48,7 +51,16 @@ typedef enum {
     T_KW_IF, T_KW_ELSE, T_KW_FOR, T_KW_TO, T_KW_STEP, T_KW_WHILE, T_KW_UNTIL,
     T_KW_PROCEDURE, T_KW_OPERATOR, T_KW_QUFUNCT, T_KW_FUNCTION, T_KW_RETURN,
     T_KW_PRINT, T_KW_DUMP, T_KW_MEASURE, T_KW_RESET,
-    T_KW_AND, T_KW_OR, T_KW_NOT, T_KW_TRUE, T_KW_FALSE
+    T_KW_AND, T_KW_OR, T_KW_NOT, T_KW_TRUE, T_KW_FALSE,
+
+    /* Real QCL, found by running Oemer's own library through this parser. */
+    T_KW_COND,    /* a routine that may be invoked under a quantum condition */
+    T_KW_EXTERN,  /* a routine the interpreter provides rather than the file */
+    T_KW_SET,     /* an interpreter option */
+    T_KW_INCLUDE, /* another file */
+    T_KW_COMPLEX, T_KW_VECTOR, T_KW_MATRIX, T_KW_TENSOR,
+    T_KW_MOD, T_KW_XOR, T_KW_EXIT, T_KW_BREAK, T_KW_INPUT,
+    T_KW_QUCOND, T_KW_DIRECTIVE
 } qcl_token_kind;
 
 typedef struct {
@@ -91,6 +103,7 @@ typedef enum {
     N_BLOCK, N_DECL, N_ASSIGN, N_IF, N_FOR, N_WHILE, N_UNTIL,
     N_CALL_STMT, N_RETURN, N_PRINT, N_DUMP, N_MEASURE, N_RESET,
     N_INVERSE, /* !op(...) */
+    N_EXIT, N_BREAK,
 
     /* declarations */
     N_ROUTINE
@@ -99,7 +112,10 @@ typedef enum {
 /* What a declaration or a routine parameter is declared as. */
 typedef enum {
     TY_INT, TY_REAL, TY_BOOLEAN, TY_STRING,
-    TY_QUREG, TY_QUVOID, TY_QUCONST, TY_QUSCRATCH
+    TY_QUREG, TY_QUVOID, TY_QUCONST, TY_QUSCRATCH,
+    TY_COMPLEX, /* parsed, and refused at run time: the kernel has no complex */
+    TY_INFER,   /* `const n = expr;` with no type written, which QCL allows */
+    TY_QUCOND   /* parsed; the enable register of a conditional routine */
 } qcl_type;
 
 typedef enum {

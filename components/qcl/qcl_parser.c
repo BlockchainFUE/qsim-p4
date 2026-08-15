@@ -145,14 +145,41 @@ static int type_of_token(int kind, qcl_type *out)
     case T_KW_QUVOID:    *out = TY_QUVOID;    return 1;
     case T_KW_QUCONST:   *out = TY_QUCONST;   return 1;
     case T_KW_QUSCRATCH: *out = TY_QUSCRATCH; return 1;
+    case T_KW_QUCOND:    *out = TY_QUCOND;    return 1;
+    case T_KW_COMPLEX:   *out = TY_COMPLEX;   return 1;
     default:             return 0;
     }
+}
+
+/*
+ * `int vector p` and `complex matrix u` are one type each in QCL. They are
+ * parsed so that a file using them gets past its declarations; using one is
+ * refused at run time, which is a better failure than a syntax error twenty
+ * lines earlier.
+ */
+static void skip_shape(parser *p)
+{
+    (void)(accept(p, T_KW_VECTOR) || accept(p, T_KW_MATRIX)
+           || accept(p, T_KW_TENSOR));
 }
 
 /* -- expressions ----------------------------------------------------------- */
 
 static qcl_node *parse_expr(parser *p);
 static qcl_node *parse_statement(parser *p);
+
+/* An identifier node from a token whose text is its name, whatever kind the
+ * lexer gave it. */
+static qcl_node *parse_primary_name(parser *p, const qcl_token *t)
+{
+    (void)bump(p);
+    qcl_node *n = node(p, N_IDENT, t);
+    if (n == NULL) {
+        return NULL;
+    }
+    n->text = qcl_arena_strndup(&p->prog->arena, p->src + t->start, t->len);
+    return n->text == NULL ? NULL : n;
+}
 
 static qcl_node *parse_primary(parser *p)
 {
@@ -212,19 +239,54 @@ static qcl_node *parse_primary(parser *p)
     case T_LPAREN: {
         (void)bump(p);
         qcl_node *inner = parse_expr(p);
-        if (inner == NULL || !expect(p, T_RPAREN, "after a parenthesised "
-                                                  "expression")) {
+        if (inner == NULL) {
+            return NULL;
+        }
+        /* `(0,1)` is how QCL writes a complex constant. It is parsed so that a
+         * file declaring one loads, and refused where it is used, since the
+         * kernel has no complex arithmetic to evaluate it with. */
+        if (accept(p, T_COMMA)) {
+            qcl_node *pair = node(p, N_BINARY, t);
+            if (pair == NULL) {
+                return NULL;
+            }
+            pair->subkind = T_COMMA;
+            pair->a = inner;
+            pair->b = parse_expr(p);
+            if (pair->b == NULL) {
+                return NULL;
+            }
+            inner = pair;
+        }
+        if (!expect(p, T_RPAREN, "after a parenthesised expression")) {
             return NULL;
         }
         return inner;
     }
+    case T_KW_INT:
+    case T_KW_REAL:
+    case T_KW_BOOLEAN:
+    case T_KW_STRING:
+        /* A type name followed by a parenthesis is a conversion: `int(x>=y)`
+         * turns a boolean into 0 or 1, which is how QCL writes it. */
+        if (p->tok[p->pos + 1u].kind != T_LPAREN) {
+            break;
+        }
+        return parse_primary_name(p, t);
+
+    case T_KW_COND:
+        /* `cond` is a keyword where a routine is declared and a value inside
+         * one: `quconst e = cond;` names the qubits the call is conditioned on.
+         * It reaches the evaluator as an ordinary name. */
     case T_IDENT: {
         (void)bump(p);
         qcl_node *n = node(p, N_IDENT, t);
         if (n == NULL) {
             return NULL;
         }
-        n->text = intern(p, t);
+        n->text = t->kind == T_KW_COND
+                      ? qcl_arena_strndup(&p->prog->arena, "cond", 4u)
+                      : intern(p, t);
         return n->text == NULL ? NULL : n;
     }
     default:
@@ -279,7 +341,24 @@ static qcl_node *parse_postfix(parser *p)
             if (index->b == NULL) {
                 return NULL;
             }
-            if (accept(p, T_DOTDOT)) {
+            /* `q[a..b]` and `q[a:b]` give first and last; `q[a::n]` and
+             * `q[a\\n]` give first and how many; `m[i,j]` subscripts a matrix,
+             * which is parsed and refused at run time. */
+            while (accept(p, T_COMMA)) {
+                qcl_node *extra = parse_expr(p);
+                if (extra == NULL) {
+                    return NULL;
+                }
+                index->subkind = T_COMMA;
+            }
+            if (accept(p, T_RANGE_END)) {
+                index->subkind = T_RANGE_END;
+                index->c = parse_expr(p);
+                if (index->c == NULL) {
+                    return NULL;
+                }
+            } else if (accept(p, T_RANGE_LEN)) {
+                index->subkind = T_RANGE_LEN;
                 index->c = parse_expr(p);
                 if (index->c == NULL) {
                     return NULL;
@@ -327,6 +406,18 @@ static qcl_node *parse_unary_power(parser *p)
 {
     const qcl_token *t = cur(p);
 
+    /* `#q` is the length of a register, and it binds tighter than any operator:
+     * #q/2-1 is (#q)/2-1, which is how every loop over a register in Oemer's
+     * library is written. */
+    if (accept(p, T_HASH)) {
+        qcl_node *n = node(p, N_UNARY, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        n->subkind = T_HASH;
+        n->a = parse_unary_power(p);
+        return n->a == NULL ? NULL : n;
+    }
     if (accept(p, T_MINUS)) {
         qcl_node *n = node(p, N_UNARY, t);
         if (n == NULL) {
@@ -381,8 +472,8 @@ static qcl_node *parse_binary_level(parser *p, const int *ops, unsigned n_ops,
 
 static qcl_node *parse_mul(parser *p)
 {
-    static const int ops[] = {T_STAR, T_SLASH, T_PERCENT};
-    return parse_binary_level(p, ops, 3u, parse_unary_power);
+    static const int ops[] = {T_STAR, T_SLASH, T_PERCENT, T_KW_MOD};
+    return parse_binary_level(p, ops, 4u, parse_unary_power);
 }
 
 static qcl_node *parse_add(parser *p)
@@ -427,8 +518,8 @@ static qcl_node *parse_and(parser *p)
 
 static qcl_node *parse_expr(parser *p)
 {
-    static const int ops[] = {T_KW_OR};
-    return parse_binary_level(p, ops, 1u, parse_and);
+    static const int ops[] = {T_KW_OR, T_KW_XOR};
+    return parse_binary_level(p, ops, 2u, parse_and);
 }
 
 /* -- statements ------------------------------------------------------------ */
@@ -543,23 +634,35 @@ static qcl_node *parse_statement(parser *p)
 
     if (type_of_token(t->kind, &type)) {
         (void)bump(p);
+        skip_shape(p);
         return parse_declaration(p, type, 0);
     }
     if (accept(p, T_KW_CONST)) {
-        if (!type_of_token(cur(p)->kind, &type)) {
-            return fail(p, cur(p), "expected a type after 'const'");
+        /* QCL allows the type to be left out - `const n = #q;` - and takes it
+         * from the value. */
+        if (type_of_token(cur(p)->kind, &type)) {
+            (void)bump(p);
+            skip_shape(p);
+            return parse_declaration(p, type, 1);
         }
-        (void)bump(p);
-        return parse_declaration(p, type, 1);
+        return parse_declaration(p, TY_INFER, 1);
     }
 
     if (accept(p, T_KW_IF)) {
+        /*
+         * QCL writes no parentheses around a condition, and a leading one is
+         * therefore part of the expression rather than a delimiter - which
+         * matters, because `if (a or b) and c {` is a condition that starts
+         * with a parenthesis and does not end with one. Parsing the expression
+         * and stopping where the block begins handles both, and needs no
+         * special case for the parenthesised form this parser used to require.
+         */
         qcl_node *n = node(p, N_IF, t);
-        if (n == NULL || !expect(p, T_LPAREN, "after 'if'")) {
+        if (n == NULL) {
             return NULL;
         }
         n->a = parse_expr(p);
-        if (n->a == NULL || !expect(p, T_RPAREN, "after a condition")) {
+        if (n->a == NULL) {
             return NULL;
         }
         n->b = parse_body(p);
@@ -610,11 +713,11 @@ static qcl_node *parse_statement(parser *p)
     if (accept(p, T_KW_WHILE) || accept(p, T_KW_UNTIL)) {
         const int until = t->kind == T_KW_UNTIL;
         qcl_node *n = node(p, until ? N_UNTIL : N_WHILE, t);
-        if (n == NULL || !expect(p, T_LPAREN, "after the keyword")) {
+        if (n == NULL) {
             return NULL;
         }
         n->a = parse_expr(p);
-        if (n->a == NULL || !expect(p, T_RPAREN, "after a condition")) {
+        if (n->a == NULL) {
             return NULL;
         }
         n->list = parse_body(p);
@@ -677,6 +780,40 @@ static qcl_node *parse_statement(parser *p)
         return expect(p, T_SEMI, "after 'reset'") ? n : NULL;
     }
 
+    /*
+     * `exit "message";` stops the program with a message, and `break` leaves a
+     * loop. Both are statements in QCL rather than functions.
+     */
+    if (accept(p, T_KW_EXIT)) {
+        qcl_node *n = node(p, N_EXIT, t);
+        if (n == NULL) {
+            return NULL;
+        }
+        if (!at(p, T_SEMI)) {
+            n->a = parse_expr(p);
+            if (n->a == NULL) {
+                return NULL;
+            }
+        }
+        return expect(p, T_SEMI, "after 'exit'") ? n : NULL;
+    }
+
+    if (accept(p, T_KW_BREAK)) {
+        qcl_node *n = node(p, N_BREAK, t);
+        return n != NULL && expect(p, T_SEMI, "after 'break'") ? n : NULL;
+    }
+
+    /* `set seed 0;` is an interpreter option, and appears inside bodies as well
+     * as at the top level. Parsed and skipped: none of the options it sets
+     * exist here. */
+    if (accept(p, T_KW_SET)) {
+        while (!at(p, T_SEMI) && !at(p, T_EOF)) {
+            (void)bump(p);
+        }
+        qcl_node *n = node(p, N_BLOCK, t);
+        return n != NULL && expect(p, T_SEMI, "after a 'set'") ? n : NULL;
+    }
+
     if (accept(p, T_KW_RETURN)) {
         qcl_node *n = node(p, N_RETURN, t);
         if (n == NULL) {
@@ -695,8 +832,40 @@ static qcl_node *parse_statement(parser *p)
         return parse_call_statement(p, 1);
     }
 
+    /* `list tf1;`, `plot`, `save` and friends drive the interpreter rather
+     * than the computation, and are skipped whole. */
+    if (accept(p, T_KW_DIRECTIVE) || accept(p, T_KW_INPUT)) {
+        while (!at(p, T_SEMI) && !at(p, T_EOF)) {
+            (void)bump(p);
+        }
+        qcl_node *n = node(p, N_BLOCK, t);
+        return n != NULL && expect(p, T_SEMI, "after the statement") ? n : NULL;
+    }
+
     /* What is left starts with a name: an assignment or a call. */
     if (at(p, T_IDENT)) {
+        /* `m[i,j] = v;` assigns through a subscript. Parsed, and refused at run
+         * time along with the matrices it exists for. */
+        if (p->tok[p->pos + 1u].kind == T_LBRACKET) {
+            const qcl_token *name = cur(p);
+            qcl_node *target = parse_postfix(p);
+            if (target == NULL) {
+                return NULL;
+            }
+            if (accept(p, T_ASSIGN)) {
+                qcl_node *n = node(p, N_ASSIGN, name);
+                if (n == NULL) {
+                    return NULL;
+                }
+                n->b = target; /* an indexed target, which eval refuses */
+                n->a = parse_expr(p);
+                if (n->a == NULL) {
+                    return NULL;
+                }
+                return expect(p, T_SEMI, "after an assignment") ? n : NULL;
+            }
+            return fail(p, name, "expected an assignment");
+        }
         if (p->tok[p->pos + 1u].kind == T_ASSIGN) {
             const qcl_token *name = bump(p);
             (void)bump(p); /* '=' */
@@ -752,6 +921,7 @@ static qcl_node *parse_routine(parser *p, qcl_routine_kind kind,
                             qcl_token_name(cur(p)->kind));
             }
             (void)bump(p);
+            skip_shape(p);
 
             const qcl_token *pname = cur(p);
             if (!at(p, T_IDENT)) {
@@ -792,16 +962,88 @@ static int parse_program(parser *p)
         qcl_node *n = NULL;
         qcl_type type;
 
+        /*
+         * `set library 1;` and `include "file";` are directives to the
+         * interpreter rather than statements. They are parsed and skipped: the
+         * options do not apply here, and inclusion is left to whoever assembles
+         * the source, which qcl_check does by being pointed at several files.
+         */
+        if (accept(p, T_KW_SET)) {
+            while (!at(p, T_SEMI) && !at(p, T_EOF)) {
+                (void)bump(p);
+            }
+            if (!expect(p, T_SEMI, "after a 'set'")) {
+                return 0;
+            }
+            continue;
+        }
+        if (accept(p, T_KW_INCLUDE)) {
+            if (!at(p, T_STRING)) {
+                (void)fail(p, cur(p), "expected a file name in quotes");
+                return 0;
+            }
+            (void)bump(p);
+            if (!expect(p, T_SEMI, "after an include")) {
+                return 0;
+            }
+            continue;
+        }
+
+        /*
+         * `extern` declares a routine the interpreter is expected to provide.
+         * The declaration is skipped rather than recorded: calling one we do
+         * not implement should say the name is unknown, which is true and
+         * useful, rather than that it has no body.
+         */
+        if (accept(p, T_KW_EXTERN)) {
+            while (!at(p, T_SEMI) && !at(p, T_EOF)) {
+                (void)bump(p);
+            }
+            if (!expect(p, T_SEMI, "after an extern declaration")) {
+                return 0;
+            }
+            continue;
+        }
+
+        /* `cond` marks a routine as conditionable. Every routine here already
+         * is, since a quantum condition folds its controls into whatever the
+         * body emits, so the qualifier is accepted and carries no information. */
+        (void)accept(p, T_KW_COND);
+
         if (accept(p, T_KW_PROCEDURE)) {
             n = parse_routine(p, R_PROCEDURE, TY_INT, 0);
         } else if (accept(p, T_KW_OPERATOR)) {
             n = parse_routine(p, R_OPERATOR, TY_INT, 0);
         } else if (accept(p, T_KW_QUFUNCT)) {
+            /* `qufunct operator f(...)` declares a routine that is both, which
+             * for us is a qufunct: the stricter of the two. */
+            (void)accept(p, T_KW_OPERATOR);
             n = parse_routine(p, R_QUFUNCT, TY_INT, 0);
         } else if (type_of_token(t->kind, &type)
                    && p->tok[p->pos + 1u].kind == T_KW_FUNCTION) {
-            (void)bump(p); /* the return type */
-            (void)bump(p); /* 'function' */
+            /* `int function f(...)`: not QCL, which has no such keyword, but
+             * this parser accepted it before Oemer's library was run through
+             * it and programs written against it still work. */
+            (void)bump(p);
+            (void)bump(p);
+            n = parse_routine(p, R_FUNCTION, type, 1);
+        } else if (type_of_token(t->kind, &type)
+                   && (p->tok[p->pos + 1u].kind == T_KW_VECTOR
+                       || p->tok[p->pos + 1u].kind == T_KW_MATRIX
+                       || p->tok[p->pos + 1u].kind == T_KW_TENSOR)
+                   && p->tok[p->pos + 2u].kind == T_IDENT
+                   && p->tok[p->pos + 3u].kind == T_LPAREN) {
+            /* `complex matrix diag(complex vector v) { ... }` */
+            (void)bump(p);
+            (void)bump(p);
+            n = parse_routine(p, R_FUNCTION, type, 1);
+        } else if (type_of_token(t->kind, &type)
+                   && p->tok[p->pos + 1u].kind == T_IDENT
+                   && p->tok[p->pos + 2u].kind == T_LPAREN) {
+            /* `int findfactor(int n) { ... }` - the real form: a type, a name
+             * and an argument list, with nothing to mark it as a routine but
+             * the parenthesis. */
+            (void)bump(p);
             n = parse_routine(p, R_FUNCTION, type, 1);
         } else {
             n = parse_statement(p);
