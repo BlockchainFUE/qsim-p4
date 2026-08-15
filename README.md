@@ -1,35 +1,102 @@
 # qsim-p4
 
-Dense state-vector quantum circuit simulator for the **ESP32-P4**, fed with OpenQASM 2.0
-circuits generated on a host by Qiskit or ScaffCC.
+A dense state-vector quantum circuit simulator written in C11, driven by OpenQASM 2.0 and by
+a QCL-style interpreter, with an error study that says what single precision costs and a
+comparison against Qiskit that says whether any of it is right.
 
-The point is not absolute speed. It is a simulator that is correct, measurable and structured
-so its gate kernel can be vectorised with the P4's 128-bit SIMD unit and split across both
-RISC-V HP cores, plus an honest account of where single precision stops being good enough.
+The point is not absolute speed. It is a simulator that is correct, measurable, and honest
+about its own limits - including the ones that turned out to be fatal to its original purpose.
 
-## Status
+## What it does
 
-**Phase 2 complete, phase 4 under way**: the state-vector core, the OpenQASM 2.0 parser and
-the specialised gate kernels all work and are verified on the host.
-
-- **Core.** Dense registers, the full gate set (H, X, Y, Z, S, S-dagger, T, T-dagger, Rx, Ry,
-  Rz, P, U, CX, CZ, CRz, CP, SWAP, CCX, multi-controlled X), projective measurement with
-  collapse, and sampling that needs no memory beyond the shot array.
-- **Parser.** The qelib1 gate set, parameter expressions, whole-register broadcast,
+- **The kernel.** Dense registers, the full gate set (H, X, Y, Z, S, S-dagger, T, T-dagger,
+  Rx, Ry, Rz, P, U, CX, CZ, CRz, CP, SWAP, CCX, multi-controlled X), any 2x2 matrix under an
+  arbitrary control mask, projective measurement with collapse, and sampling that needs no
+  memory beyond the shot array. Gates split across cores with bit-identical results.
+- **OpenQASM 2.0**, the qelib1 gate set, parameter expressions, whole-register broadcast,
   user-defined `gate` declarations, mid-circuit measurement, `reset`, and gates conditioned on
-  a classical register. A circuit is parsed once into a flat instruction list and can then be
-  run any number of times.
+  a classical register. Parsed once into a flat instruction list, then run any number of times.
+- **A QCL interpreter.** Bernhard Ömer's language: classical types and control flow beside
+  quantum registers, four kinds of routine, `!` for applying an inverse, invocation under a
+  quantum condition, and `quscratch` with automatic uncomputation. Pointed at his own library
+  it runs 9 of 10 files, and **his `shor.qcl` factors 15 and his `grover.qcl` finds the number
+  it was asked for**, both unmodified.
+- **Three demonstrations** of Shor breaking a key, written to be run in front of an audience -
+  see below.
 
-46 test executables pass in both the single- and double-precision configurations, clean under
+52 test executables pass in both the single- and double-precision configurations, clean under
 AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. `tools/mutation_test.sh`
 kills 38 of 41 injected defects; the three survivors are documented in
+[CLAUDE.md](CLAUDE.md), which is the design record for the whole project.
+
+## Building
+
+Requires only CMake >= 3.20 and a C11 compiler. No ESP-IDF, no network, no external
+dependencies - the test harness is in-tree for that reason.
+
+```sh
+cmake -S host -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+`-DQSIM_SANITIZE=ON` adds AddressSanitizer and UndefinedBehaviorSanitizer;
+`-DQSIM_SANITIZE_THREAD=ON` adds ThreadSanitizer, which is what checks the parallel kernel.
+Verified on macOS/arm64 with Apple clang; Linux/x86-64 is a supported target of the same build
+but has not been exercised.
+
+## The ESP32-P4 port, and why there isn't one
+
+The name is the original target: a simulator small enough for a microcontroller, with the
+kernel vectorised for the P4's 128-bit SIMD unit and split across its two RISC-V cores. The
+kernel is still written for that - single precision throughout, no allocation in the gate
+loop, three-function platform layer, no ESP-IDF dependency anywhere in `components/`.
+
+The port was abandoned anyway, and the measurement that killed it is worth more than the port
+would have been. Ömer's original `qcl` factors 15 about 65x faster than this does, and
+factoring **1023** it wins outright: 44 minutes and 1.2 MB against a dense state vector that
+would need 36 petabytes. His simulator is sparse. On the state his Shor actually builds, 256
+of 4,194,304 amplitudes are non-zero - a density of 0.006% - and a dense simulator spends 2^n
+on every gate whatever the state contains. The crossover is about one non-zero amplitude in
+250, and the famous algorithms all sit far below it.
+
+That does not make dense the wrong choice - it is the right one for a fixed allocation with a
+predictable sweep, which is exactly what a microcontroller wants. It makes the *target* the
+wrong one: 21 qubits in 32 MB of PSRAM is not enough to be interesting, and the second core
+buys less than it looks like it should. The details, with numbers, are in
 [CLAUDE.md](CLAUDE.md).
 
-The largest thing it runs so far is Shor's algorithm factoring 15
-([circuits/shor15.qasm](circuits/shor15.qasm), 8 qubits): phase estimation over
-`|y> -> |7y mod 15>`, then continued fractions and gcd on the host. Every shot measures one
-of the four exact phases, and half of them yield 15 = 3 x 5 - the other half are the
-algorithm's own failure modes.
+## Breaking a key, live
+
+Three programs under [`host/demo/`](host/demo), written for a stage rather than a test suite.
+They exist because "quantum computers will kill blockchain" is said often enough to deserve an
+answer with numbers in it, and the answer lands better when the toy version really does fall
+over in front of people.
+
+| program | what it breaks | qubits | state |
+|---|---|---|---|
+| `break_rsa` | N = 15, via [`circuits/shor15.qasm`](circuits/shor15.qasm) | 8 | 2 KB |
+| `break_key` | a real 8-bit RSA key in PKCS#1 PEM, message typed in | 12 | 32 KB |
+| `break_ecc` | a 6-bit key on an Edwards curve, then forges a signature | 18 | 2 MB |
+
+`break_ecc` is the one for a blockchain audience, because a chain does not rest on encryption -
+it rests on signatures. It builds a key pair on `-x² + y² = 1 + 8x²y² mod 61`, which is the
+Ed25519 equation over a 6-bit prime, signs a transaction, destroys the private key, recovers it
+from the public one, and then signs a *different* transaction that the original public key
+accepts.
+
+```sh
+./build/break_ecc --explain --dir /tmp/demo
+```
+
+`--explain` turns it into something a non-specialist can follow - no mathematics, and the
+common wrong explanation ("a quantum computer tries every key at once") corrected explicitly.
+A full run is checked in, in English and Spanish:
+[docs/forging-a-signature.en.md](docs/forging-a-signature.en.md).
+
+Every demonstration says out loud where it cheats. The oracle is a lookup table, which no real
+machine has, and which is why 18 qubits suffice here where a circuit oracle would need 70 at
+the same key size and ~2303 at Ed25519's. That gap is the point of the closing section.
 
 ## Accuracy
 
@@ -68,12 +135,10 @@ precisions, never shot sequences.
 
 Gates also split across cores, with bit-identical results however many workers they are
 divided between. On this host that is worth 2.4x at best and nothing at all on registers too
-small or too large - the kernel is bound by memory bandwidth, not arithmetic, which is a
-result worth having before the port rather than after it.
+small or too large - the kernel is bound by memory bandwidth, not arithmetic. That is a
+result worth having before committing to a two-core chip, rather than after.
 
-Next: the ESP-IDF port. The only thing left before it is SIMD, which needs the target's
-instruction set in front of it to be worth writing. Nothing has been built for or run on
-hardware yet.
+Nothing has been built for or run on hardware.
 
 ## Running a circuit
 
@@ -167,9 +232,15 @@ Shor with the counting register widened, every controlled `U^(2^j)` written out 
 18 qubits and 114,822 instructions take 47 ms to parse and 6.4 s to run, and the measured
 phases are still exactly on the multiples of `2^n/4` that a period of 4 demands.
 
-These are host numbers on hardware that is not the point of the project; the ESP32-P4 figures
-come with the port.
+These are host numbers, on an Apple M2.
 
 ## Licence
 
-Not yet chosen.
+Not yet chosen, which by default means all rights reserved. Ask before reusing any of it.
+
+## Credits
+
+The QCL language is Bernhard Ömer's, and `tools/qcl_coverage.sh` is pointed at his own
+distribution rather than at tests written here - which is how most of what the interpreter got
+wrong was found. Qiskit is used as the reference state vector in `tools/qiskit_compare.sh`.
+Neither is vendored; both are referenced by path.
