@@ -158,6 +158,27 @@ void qsim_apply_mcx(qsim_state *s, const unsigned *controls, unsigned n_ctrl,
                     unsigned target);
 
 /*
+ * An arbitrary 2x2 matrix on `target`, applied only where every qubit in
+ * `controls` is 1. The mask is a bitmask over qubit indices, so bit k set means
+ * qubit k is a control; it must not contain `target`.
+ *
+ * This is the general form of the two functions above - an empty mask is
+ * qsim_apply_1q, a single bit is qsim_apply_ctrl_1q, and X with any mask is
+ * qsim_apply_mcx - and those two cases are delegated to them, so the fast paths
+ * of phase 4 still apply where they can. Only two or more controls reach the
+ * masked sweep here, which is slower per amplitude because it tests each one.
+ *
+ * It exists for phase 6. A QCL operator can be invoked under an arbitrary number
+ * of controls, and the interpreter represents every quantum operation as exactly
+ * this triple - matrix, target, control mask - because then applying a routine
+ * under extra controls is an OR into the mask, and inverting it is the conjugate
+ * transpose of the matrix. Both of the hard features of the language reduce to
+ * arithmetic on this signature rather than to a table of special cases.
+ */
+void qsim_apply_masked_1q(qsim_state *s, uint64_t controls, unsigned target,
+                          const qs_real m[8]);
+
+/*
  * The phase 1 kernels, frozen: one loop nest, one 2x2 matrix, no inspection of
  * the matrix and no specialisation by stride. Same contract and same results as
  * the two functions above, only slower.

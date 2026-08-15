@@ -950,6 +950,117 @@ void qsim_apply_mcx(qsim_state *s, const unsigned *controls, unsigned n_ctrl,
     }
 }
 
+/* -- an arbitrary matrix under an arbitrary control mask ------------------ */
+
+/*
+ * The general case, and the one phase 6 is built on. Blocks are swept as usual
+ * and each pair is tested against the mask, which is the same shape as
+ * qsim_apply_mcx and costs the same branch per pair; the alternative,
+ * enumerating only the 2^(n-1-controls) index patterns that pass, needs a
+ * scatter per element and is worth doing when something makes it the hot loop.
+ *
+ * The classification still applies, so a masked Z still skips the half of the
+ * pairs it would multiply by one, and a masked X is still an exchange with no
+ * arithmetic.
+ */
+static void masked_1q(qsim_state *s, uint64_t mask, unsigned target,
+                      const qs_real *restrict m, qsim_gate_class kind)
+{
+    const uint64_t dim = s->dim;
+    const uint64_t stride = UINT64_C(1) << target;
+    const uint64_t span = stride << 1;
+
+    qs_real *restrict re = s->re;
+    qs_real *restrict im = s->im;
+
+    const qs_real a_re = m[QSIM_M00_RE], a_im = m[QSIM_M00_IM];
+    const qs_real b_re = m[QSIM_M01_RE], b_im = m[QSIM_M01_IM];
+    const qs_real c_re = m[QSIM_M10_RE], c_im = m[QSIM_M10_IM];
+    const qs_real d_re = m[QSIM_M11_RE], d_im = m[QSIM_M11_IM];
+
+    const int skip_lo = kind == QSIM_GATE_DIAGONAL && is_one(a_re, a_im);
+    const int skip_hi = kind == QSIM_GATE_DIAGONAL && is_one(d_re, d_im);
+    const int plain = kind == QSIM_GATE_ANTIDIAGONAL && is_one(b_re, b_im)
+                      && is_one(c_re, c_im);
+
+    for (uint64_t block = 0; block < dim; block += span) {
+        for (uint64_t off = 0; off < stride; ++off) {
+            const uint64_t lo = block + off;
+            if ((lo & mask) != mask) {
+                continue;
+            }
+            const uint64_t hi = lo + stride;
+
+            const qs_real x_re = re[lo], x_im = im[lo];
+            const qs_real y_re = re[hi], y_im = im[hi];
+
+            switch (kind) {
+            case QSIM_GATE_DIAGONAL:
+                if (!skip_lo) {
+                    re[lo] = a_re * x_re - a_im * x_im;
+                    im[lo] = a_re * x_im + a_im * x_re;
+                }
+                if (!skip_hi) {
+                    re[hi] = d_re * y_re - d_im * y_im;
+                    im[hi] = d_re * y_im + d_im * y_re;
+                }
+                break;
+            case QSIM_GATE_ANTIDIAGONAL:
+                if (plain) {
+                    re[lo] = y_re;
+                    im[lo] = y_im;
+                    re[hi] = x_re;
+                    im[hi] = x_im;
+                } else {
+                    re[lo] = b_re * y_re - b_im * y_im;
+                    im[lo] = b_re * y_im + b_im * y_re;
+                    re[hi] = c_re * x_re - c_im * x_im;
+                    im[hi] = c_re * x_im + c_im * x_re;
+                }
+                break;
+            case QSIM_GATE_IDENTITY:
+            case QSIM_GATE_GENERAL:
+                re[lo] = a_re * x_re - a_im * x_im + b_re * y_re - b_im * y_im;
+                im[lo] = a_re * x_im + a_im * x_re + b_re * y_im + b_im * y_re;
+                re[hi] = c_re * x_re - c_im * x_im + d_re * y_re - d_im * y_im;
+                im[hi] = c_re * x_im + c_im * x_re + d_re * y_im + d_im * y_re;
+                break;
+            }
+        }
+    }
+}
+
+void qsim_apply_masked_1q(qsim_state *s, uint64_t controls, unsigned target,
+                          const qs_real m[8])
+{
+    assert(s != NULL);
+    assert(target < s->n_qubits);
+    assert((controls & (UINT64_C(1) << target)) == 0u);
+    assert(s->n_qubits >= 64u || controls < (UINT64_C(1) << s->n_qubits));
+
+    const qsim_gate_class kind = qsim_classify_1q(m);
+    if (kind == QSIM_GATE_IDENTITY) {
+        return;
+    }
+
+    /* No controls, or one: the specialised kernels already handle those, and
+     * they are faster than any masked sweep. Only two or more get here. */
+    if (controls == 0u) {
+        qsim_apply_1q(s, target, m);
+        return;
+    }
+    if ((controls & (controls - 1u)) == 0u) {
+        unsigned only = 0u;
+        while (((controls >> only) & 1u) == 0u) {
+            only++;
+        }
+        qsim_apply_ctrl_1q(s, only, target, m);
+        return;
+    }
+
+    masked_1q(s, controls, target, m, kind);
+}
+
 /* -- gate matrices ------------------------------------------------------- */
 
 /*

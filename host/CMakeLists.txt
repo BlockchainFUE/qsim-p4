@@ -189,6 +189,7 @@ set(QSIM_SUITES
     test_gates_basic
     test_gates_ctrl
     test_fastpath
+    test_masked
     test_parallel
     test_rotations
     test_measure

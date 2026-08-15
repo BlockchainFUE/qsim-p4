@@ -532,7 +532,7 @@ deliberate decision rather than an oversight:
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths and the multi-core split done**; SIMD waits for the target |
 | 5 | numerical verification against Qiskit, error study, benchmarks | **done** |
-| 6 | QCL-style interpreter | not requested |
+| 6 | QCL-style interpreter | **in progress**: the kernel primitive it needs is in |
 
 **The work order is now 2, 4, 5, 3.** Development continues on the host and the ESP32-P4 port
 comes after the kernel and the error study, not before them. The phase *numbers* are left
@@ -549,6 +549,42 @@ study is entirely host work, since it is the float build compared against the do
 Do not start a phase before the previous one in the work order has its tests passing on the
 host. One git commit per closed phase. Anything that cannot be tested on the host is marked
 unverified in its commit message.
+
+## QCL, and the one primitive it needs
+
+Phase 6 is a QCL-style interpreter: Ömer's language, so classical types and control flow
+beside quantum registers, four kinds of routine, application of an inverse with `!`, invoking
+a routine under arbitrary controls, and automatic uncomputation of scratch registers.
+
+That is a language rather than a parser, and it is the largest thing in this project. What
+makes it tractable is a single representation choice, made before any of it was written:
+
+**The interpreter emits a trace of uniform operations - a 2x2 matrix, a target qubit, and a
+control mask - and the three hard features of the language are transformations on that
+trace.**
+
+| feature | what it is on the trace |
+|---|---|
+| `!op`, apply the inverse | walk it backwards, conjugate-transpose each matrix |
+| invoke a routine under controls | OR the extra controls into every mask |
+| `quscratch` uncomputation | keep the trace, apply its inverse when the scratch dies |
+
+No table of per-gate inverses, no special case per gate for controlled invocation, no
+compiler pass. A gate's inverse is arithmetic on eight numbers, and a controlled routine is a
+bitwise OR. SWAP is the one gate that does not fit the shape, so in a traced context it
+becomes its three CNOTs, which is exact and three sweeps rather than one.
+
+The kernel needed exactly one new function for this, `qsim_apply_masked_1q`: any 2x2 matrix on
+a target, under any set of controls given as a bitmask. It generalises the three application
+functions phase 1 wrote - no controls, one control, multi-controlled X - and delegates the
+first two to them, so the phase 4 specialisations still apply where they can and only two or
+more controls reach the masked sweep.
+
+`host/tests/test_masked.c` checks it three ways: against `qsim_apply_1q_ref` and
+`qsim_apply_ctrl_1q_ref` where the mask has zero or one bit, bit for bit; against
+`qsim_apply_mcx` for X under every mask, also bit for bit; and against a dense unitary built
+from its element-by-element definition, for every mask and every target at up to 5 qubits,
+agreeing to 4.5e-08.
 
 ## Memory budget (target, not yet measured)
 

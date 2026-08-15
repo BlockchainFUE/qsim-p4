@@ -151,6 +151,26 @@ mutate "swap exchanges the wrong index pair" "$GATES" \
 "                const uint64_t p = i + j;
                 const uint64_t q = i + j + abit + bbit;"
 
+mutate "masked sweep acts where the controls are 0" "$GATES" \
+"            const uint64_t lo = block + off;
+            if ((lo & mask) != mask) {
+                continue;
+            }
+            const uint64_t hi = lo + stride;
+
+            const qs_real x_re = re[lo], x_im = im[lo];" \
+"            const uint64_t lo = block + off;
+            if ((lo & mask) == mask && mask != 0u) {
+                continue;
+            }
+            const uint64_t hi = lo + stride;
+
+            const qs_real x_re = re[lo], x_im = im[lo];"
+
+mutate "single-control mask swaps control and target" "$GATES" \
+"        qsim_apply_ctrl_1q(s, only, target, m);" \
+"        qsim_apply_ctrl_1q(s, target, only, m);"
+
 mutate "mcx control mask test inverted" "$GATES" \
 "if ((lo & mask) != mask) {" \
 "if ((lo & mask) == mask && mask != 0u) {"
