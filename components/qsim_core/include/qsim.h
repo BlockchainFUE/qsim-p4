@@ -179,6 +179,28 @@ void qsim_apply_masked_1q(qsim_state *s, uint64_t controls, unsigned target,
                           const qs_real m[8]);
 
 /*
+ * Permutes a contiguous run of qubits according to `perm`, in the subspace where
+ * every qubit of `controls` is 1. `perm` maps a value of the sub-register to
+ * where it goes, and must be a permutation of [0, 2^n_targets).
+ *
+ * This is an oracle applied as a table rather than a circuit built from gates,
+ * and the difference is worth being clear about: a modular multiplication
+ * synthesised into CNOTs and Toffolis would cost thousands of sweeps, while this
+ * costs one, and no real machine could do it. It is what QCL's `Perm` does, and
+ * what every "compiled" laboratory demonstration of Shor does implicitly. It
+ * makes a demonstration possible that would otherwise not be; it does not make
+ * the machine that could run it any closer.
+ *
+ * Being a permutation, it is exact: amplitudes are moved, never combined.
+ *
+ * `visited` is scratch of at least 2^n_targets bytes, supplied by the caller
+ * because the kernel does not allocate. It is used once per call to find the
+ * permutation's cycles, and its contents on return mean nothing.
+ */
+void qsim_apply_perm(qsim_state *s, uint64_t controls, unsigned first_target,
+                     unsigned n_targets, const uint32_t *perm, uint8_t *visited);
+
+/*
  * The phase 1 kernels, frozen: one loop nest, one 2x2 matrix, no inspection of
  * the matrix and no specialisation by stride. Same contract and same results as
  * the two functions above, only slower.

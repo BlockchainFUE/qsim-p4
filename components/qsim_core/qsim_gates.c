@@ -69,6 +69,8 @@
  * control < target and control > target. See ctrl_nest below.
  */
 
+#include <string.h>
+
 #include "qsim_internal.h"
 #include "qsim_platform.h"
 
@@ -1059,6 +1061,80 @@ void qsim_apply_masked_1q(qsim_state *s, uint64_t controls, unsigned target,
     }
 
     masked_1q(s, controls, target, m, kind);
+}
+
+/* -- a permutation of a sub-register -------------------------------------- */
+
+void qsim_apply_perm(qsim_state *s, uint64_t controls, unsigned first_target,
+                     unsigned n_targets, const uint32_t *perm, uint8_t *visited)
+{
+    assert(s != NULL);
+    assert(perm != NULL && visited != NULL);
+    assert(n_targets > 0u && n_targets <= 24u);
+    assert(first_target + n_targets <= s->n_qubits);
+
+    const uint32_t size = 1u << n_targets;
+    const uint64_t tmask = ((UINT64_C(1) << n_targets) - 1u) << first_target;
+    assert((controls & tmask) == 0u);
+
+    const uint64_t dim = s->dim;
+    qs_real *restrict re = s->re;
+    qs_real *restrict im = s->im;
+
+    /*
+     * The permutation's cycles are found once, before the sweep, and `visited`
+     * comes out holding one flag per value: set on exactly one member of each
+     * ring that actually moves. Doing this inside the sweep instead would
+     * multiply the whole gate by the length of a cycle, which is the difference
+     * between one pass over the state and two hundred.
+     */
+    memset(visited, 0, size);
+    for (uint32_t v = 0; v < size; ++v) {
+        if (visited[v] != 0u || perm[v] == v) {
+            continue;
+        }
+        visited[v] = 2u; /* the representative */
+        for (uint32_t w = perm[v]; w != v; w = perm[w]) {
+            visited[w] = 1u; /* a member, and not the one to start from */
+        }
+    }
+
+    /*
+     * One pass over the state. Each base index is the part of the index outside
+     * the sub-register, so the 2^n_targets amplitudes it names are exactly what
+     * the permutation moves among themselves; one saved amplitude rotates a
+     * whole ring in place.
+     */
+    for (uint64_t base = 0; base < dim; ++base) {
+        if ((base & tmask) != 0u || (base & controls) != controls) {
+            continue;
+        }
+
+        for (uint32_t start = 0; start < size; ++start) {
+            if (visited[start] != 2u) {
+                continue;
+            }
+
+            const uint64_t first = base | ((uint64_t)start << first_target);
+            qs_real carry_re = re[first];
+            qs_real carry_im = im[first];
+
+            uint32_t v = start;
+            do {
+                const uint32_t next = perm[v];
+                const uint64_t at = base | ((uint64_t)next << first_target);
+
+                const qs_real held_re = re[at];
+                const qs_real held_im = im[at];
+                re[at] = carry_re;
+                im[at] = carry_im;
+                carry_re = held_re;
+                carry_im = held_im;
+
+                v = next;
+            } while (v != start);
+        }
+    }
 }
 
 /* -- gate matrices ------------------------------------------------------- */

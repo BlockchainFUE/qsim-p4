@@ -297,6 +297,10 @@ target_compile_options(qcl_check PRIVATE ${QSIM_TEST_WARNINGS})
 # the same form, small enough for a microcontroller - the whole thing is 8
 # qubits and two kilobytes of state.
 
+add_executable(break_key demo/break_key.c)
+target_link_libraries(break_key PRIVATE qsim_core)
+target_compile_options(break_key PRIVATE ${QSIM_TEST_WARNINGS})
+
 add_executable(break_rsa demo/break_rsa.c)
 target_link_libraries(break_rsa PRIVATE qasm_parser)
 target_compile_options(break_rsa PRIVATE ${QSIM_TEST_WARNINGS})
