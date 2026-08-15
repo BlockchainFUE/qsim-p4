@@ -811,6 +811,44 @@ actually falls over on stage.
 | `break_key` | a real 8-bit RSA key in PKCS#1 PEM, message typed in | 12 | 32 KB |
 | `break_ecc` | a 6-bit key on an Edwards curve, then forges a signature | 18 | 2 MB |
 
+### `--explain`
+
+Both `break_key` and `break_ecc` take it, and it changes who the program is talking to. Without
+it they print what happened; with it they print what it means, at the length a room that has to
+decide something about it afterwards needs - a lawyer, a regulator, a board. The paragraphs
+contain no mathematics at all. They also show the keys as files, since a PEM block is the thing
+a non-specialist recognises, and `--dir D` writes those files to disk so that the deletion in
+the middle of the demonstration is a fact about the filesystem rather than an assertion.
+
+Three claims in that prose are load-bearing and are the reason it is worth writing carefully:
+
+- **"A quantum computer tries every key at once" is wrong**, and both programs say so
+  explicitly. Brute force is what these machines are bad at - the best quantum search halves
+  the bits, which a longer key answers. What breaks is one specific piece of arithmetic that
+  turned out to have a shortcut, and saying it the popular way makes the threat sound both
+  larger and vaguer than it is.
+- **Encryption and signatures are exposed differently.** Ciphertext copied today can be opened
+  when the machine arrives, so long-lived confidential data is at risk *now*; a signature
+  cannot be forged before the machine exists, so the exposure there is keys still in use when
+  it does. Conflating the two produces bad decisions in both directions.
+- **The forged signature is not detectably a forgery**, because it is not one - it is a
+  genuine signature by the same key. Which means non-repudiation fails symmetrically: an owner
+  can also disown a real signature and be right. What still carries a settled record is the
+  ledger's own ordering, not the signature in it.
+
+Text is wrapped by `say()` in `explain.c` rather than by hand, so the paragraphs live in the
+source as prose that can be read and argued with instead of as a column of `printf` calls with
+the line breaks baked in. A line indented by two spaces is passed through as written, which is
+what the tables and the key files need.
+
+`host/demo/pem.c` holds the DER and base64 both programs use. `break_key` writes a genuine
+PKCS#1 file that openssl loads and prints; `break_ecc` writes an RFC 5915-shaped file labelled
+`TOY EC PRIVATE KEY`, because openssl parses its structure but no toolkit will ever load a
+curve over a 6-bit prime, and a file claiming to be a standard artifact while not being one is
+the wrong kind of theatre.
+
+### The elliptic-curve one
+
 `break_ecc` is the one for a blockchain audience, because encryption is not what a chain rests
 on. It builds a key pair on **-x^2 + y^2 = 1 + d*x^2*y^2 mod 61** with d = 8 and G = (1, 28) - the
 Ed25519 equation over a 6-bit prime - signs a transaction with a Schnorr signature, destroys

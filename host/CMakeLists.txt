@@ -297,7 +297,7 @@ target_compile_options(qcl_check PRIVATE ${QSIM_TEST_WARNINGS})
 # the same form, small enough for a microcontroller - the whole thing is 8
 # qubits and two kilobytes of state.
 
-add_executable(break_key demo/break_key.c)
+add_executable(break_key demo/break_key.c demo/pem.c demo/explain.c)
 target_link_libraries(break_key PRIVATE qsim_core)
 target_compile_options(break_key PRIVATE ${QSIM_TEST_WARNINGS})
 
@@ -305,7 +305,7 @@ target_compile_options(break_key PRIVATE ${QSIM_TEST_WARNINGS})
 # concerns a chain: signatures rather than encryption. Recovers a private key
 # from a published public one and forges a transaction with it.
 
-add_executable(break_ecc demo/break_ecc.c)
+add_executable(break_ecc demo/break_ecc.c demo/pem.c demo/explain.c)
 target_link_libraries(break_ecc PRIVATE qsim_core)
 target_compile_options(break_ecc PRIVATE ${QSIM_TEST_WARNINGS})
 

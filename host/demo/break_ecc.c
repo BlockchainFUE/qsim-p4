@@ -38,6 +38,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "explain.h"
+#include "pem.h"
 #include "qsim.h"
 #include "qsim_platform.h"
 
@@ -195,6 +197,60 @@ static int verify(point public_key, const char *message, signature sig)
     return lhs.x == rhs.x && lhs.y == rhs.y;
 }
 
+/* -- the keys, as files ---------------------------------------------------- */
+
+/*
+ * The same wrapper a real key file has - RFC 5915's ECPrivateKey is a version,
+ * the secret scalar as an OCTET STRING and the public point as a BIT STRING, in
+ * DER, in base64, between two labelled lines. The label says TOY because it is
+ * one: no toolkit will load a curve over a 6-bit prime, and a file that claimed
+ * to be a standard artifact while not being one would be the wrong kind of
+ * theatre. What is genuine is the shape, and the shape is the thing an audience
+ * recognises - an Ed25519 file is this with 32 bytes where this has one.
+ */
+static void write_key_pem(FILE *f, const char *indent, uint64_t secret,
+                          point public_key, int private)
+{
+    const unsigned char scalar = (unsigned char)secret;
+    const unsigned char encoded_point[3] = {0x04, /* uncompressed */
+                                            (unsigned char)public_key.x,
+                                            (unsigned char)public_key.y};
+
+    der_buffer body = {{0}, 0u};
+    der_buffer der = {{0}, 0u};
+
+    if (private) {
+        der_integer(&body, 1u);
+        der_octet_string(&body, &scalar, 1u);
+    }
+    der_bit_string(&body, encoded_point, sizeof encoded_point);
+    der_sequence(&der, &body);
+
+    pem_write(f, indent, private ? "TOY EC PRIVATE KEY" : "TOY EC PUBLIC KEY",
+              &der);
+}
+
+/* With --dir, the files exist and the private one is really deleted, so the
+ * middle of the demonstration is a fact on the disk rather than an assertion. */
+static void write_key_files(const char *dir, uint64_t secret, point public_key)
+{
+    char path[512];
+
+    (void)snprintf(path, sizeof path, "%s/private.pem", dir);
+    FILE *f = fopen(path, "wb");
+    if (f != NULL) {
+        write_key_pem(f, NULL, secret, public_key, 1);
+        (void)fclose(f);
+    }
+
+    (void)snprintf(path, sizeof path, "%s/public.pem", dir);
+    f = fopen(path, "wb");
+    if (f != NULL) {
+        write_key_pem(f, NULL, secret, public_key, 0);
+        (void)fclose(f);
+    }
+}
+
 /* -- the quantum part ------------------------------------------------------ */
 
 static void inverse_qft(qsim_state *s, unsigned first, unsigned count)
@@ -320,6 +376,7 @@ int main(int argc, char **argv)
     int interactive = 0;
     const char *transaction = "pay 10 to alice";
     const char *forged = "pay 1000000 to me";
+    const char *dir = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--pause") == 0) {
@@ -332,14 +389,28 @@ int main(int argc, char **argv)
             forged = argv[++i];
         } else if (i + 1 < argc && strcmp(argv[i], "--seed") == 0) {
             seed = strtoull(argv[++i], NULL, 10);
+        } else if (i + 1 < argc && strcmp(argv[i], "--dir") == 0) {
+            dir = argv[++i];
+        } else if (strcmp(argv[i], "--explain") == 0) {
+            explain_enable();
         } else {
             printf("usage: break_ecc [--key k] [--tx TEXT] [--forge TEXT] "
-                   "[--seed s] [--pause]\n");
+                   "[--seed s] [--dir D] [--explain] [--pause]\n");
             return 2;
         }
     }
 
     build_group();
+
+    say("\nWhat follows is a signature being forged. Not a signature copied, "
+        "and not a system misconfigured - a valid signature on a document its "
+        "supposed author never saw, made by working out their private key from "
+        "information they published on purpose.\n\n"
+        "It is done on a key small enough to be broken in two seconds, and the "
+        "last section is about the distance between that key and a real one. "
+        "The point of the exercise is not that this is possible today. It is "
+        "that the thing being relied on is a computation being hard, and hard "
+        "is not the same as impossible, and computations get easier.\n");
 
     const point public_key = scalar_mul(secret, GENERATOR);
     const signature sig = sign(secret, 11u, transaction, public_key);
@@ -347,6 +418,23 @@ int main(int argc, char **argv)
     /* -- 1. a key and a signed transaction --------------------------------- */
 
     printf("\n=== 1. A wallet, and a transaction it signed ===\n\n");
+
+    say("A wallet is two numbers, generated together and never separated. One "
+        "is kept - the private key - and one is published: the public key. On "
+        "this kind of chain the public key *is* the account. There is no "
+        "registry, no username, no bank behind it; whoever knows the private "
+        "key is the owner, by definition and by the only mechanism there is.\n\n"
+        "The two are related by an operation that is quick in one direction and "
+        "believed to be hopeless in the other. Take a fixed point on a curve, "
+        "add it to itself as many times as the private key says, and you get "
+        "the public key. Going back - being handed the result and asked how "
+        "many times - is the problem this whole demonstration is about.\n\n"
+        "It is worth being exact about what the security claim is. Nobody has "
+        "proved that going back is hard. What is known is that decades of "
+        "people trying have not found a quick way on an ordinary computer. "
+        "That is the entire foundation, and it is a reasonable one, but it is "
+        "an empirical claim rather than a mathematical guarantee.\n\n");
+
     printf("  curve         -x^2 + y^2 = 1 + %u x^2 y^2  (mod %u)\n", CURVE_D,
            CURVE_P);
     printf("                the Ed25519 equation, over a 6-bit prime\n");
@@ -354,17 +442,61 @@ int main(int argc, char **argv)
            GENERATOR.y, GROUP_N);
     printf("  private key   k = %" PRIu64 "\n", secret);
     printf("  public key    P = kG = (%u, %u)\n", public_key.x, public_key.y);
+    if (explaining()) {
+        printf("\n  These are the two files. On a server they would be exactly\n");
+        printf("  this, with 32 bytes of key where these have one:\n\n");
+        printf("    private.pem\n");
+        write_key_pem(stdout, "      ", secret, public_key, 1);
+        printf("\n    public.pem\n");
+        write_key_pem(stdout, "      ", secret, public_key, 0);
+
+        say("\nThe encoding is the real one - the same DER structure and the "
+            "same base64 wrapper as RFC 5915, which is why openssl will read "
+            "the structure of that file. It will refuse to load it as a key, "
+            "and correctly: no toolkit knows a curve over a 6-bit prime, "
+            "because nobody would want one for anything but this.\n");
+    }
+
+    if (dir != NULL) {
+        write_key_files(dir, secret, public_key);
+        printf("\n  written to %s/private.pem and %s/public.pem\n", dir, dir);
+    }
+
+    say("\nNow a transaction. Signing does not encrypt anything - the text "
+        "stays readable, and that is deliberate, because a ledger everyone can "
+        "audit is the point. What the signature adds is a number computed from "
+        "the message and the private key together, such that anyone holding "
+        "only the public key can check it, and nobody without the private key "
+        "can produce it.\n\n"
+        "Two properties follow, and they are the ones that carry legal weight. "
+        "The signature is bound to this exact text, so a single character "
+        "changed anywhere makes it fail. And it is bound to this exact key, so "
+        "its holder cannot afterwards say somebody else wrote it. That second "
+        "property has a name - non-repudiation - and it is the one that stops "
+        "being true later in this program.\n");
+
     printf("\n  transaction   \"%s\"\n", transaction);
     printf("  signature     R = (%u, %u), s = %" PRIu64 "\n", sig.r.x, sig.r.y,
            sig.s);
     printf("  verifies      %s\n",
            verify(public_key, transaction, sig) ? "yes" : "no");
 
+    say("\nThat \"yes\" is the whole of the evidence. There is nothing else "
+        "behind it: no witness, no notary, no server that remembers. The "
+        "assertion that this person authorised this transfer rests entirely on "
+        "the claim that only they could have produced that pair of numbers.\n");
+
     pause_here(interactive, "throw the private key away");
 
     /* -- 2. no key --------------------------------------------------------- */
 
     printf("\n=== 2. The private key is gone ===\n\n");
+    if (dir != NULL) {
+        char path[512];
+        (void)snprintf(path, sizeof path, "%s/private.pem", dir);
+        (void)remove(path);
+        printf("  rm %s\n\n", path);
+    }
     printf("  What a chain publishes, and what is left here:\n\n");
     printf("      public key   (%u, %u)\n", public_key.x, public_key.y);
     printf("      signature    R = (%u, %u), s = %" PRIu64 "\n", sig.r.x,
@@ -372,6 +504,19 @@ int main(int argc, char **argv)
     printf("\n  Note that this is not a hashed address. Ed25519 public keys go\n");
     printf("  into transactions in the clear, so every key a chain has ever\n");
     printf("  seen is already published.\n");
+
+    say("\nThat sentence deserves unpacking, because it is the part with "
+        "consequences and it is easy to skate over.\n\n"
+        "Some systems publish a shortened fingerprint of the public key rather "
+        "than the key, and only reveal the key itself when the account is first "
+        "used. That buys a little cover. This kind of chain does not do it: the "
+        "public key sits in the transaction in the clear, and a ledger is by "
+        "construction permanent and replicated. So the material an attacker "
+        "needs is already in everyone's hands, has been since the day the "
+        "account was used, and cannot be withdrawn.\n\n"
+        "Which means there is no incident to detect and no breach to disclose. "
+        "Nothing is stolen when this attack happens. Everything it consumes was "
+        "given away on purpose, by design, years earlier.\n");
 
     pause_here(interactive, "find the discrete logarithm");
 
@@ -381,6 +526,33 @@ int main(int argc, char **argv)
     const unsigned m = 6u; /* counting qubits per register, 2^m = the order */
 
     printf("\n=== 3. Finding k from P ===\n\n");
+
+    say("The usual explanation of what happens next is that a quantum computer "
+        "tries every possible key at once. That explanation is wrong, and the "
+        "difference matters, because the wrong version makes the threat sound "
+        "both larger and vaguer than it is.\n\n"
+        "Trying every key is what a quantum computer is *bad* at. Against a "
+        "well-chosen key of this kind, brute force gets no real help: the best "
+        "quantum search halves the number of bits of work, so a scheme built to "
+        "resist it simply uses a longer key and the matter is closed. That is "
+        "why symmetric encryption - the kind that protects a disk or a "
+        "connection - is not in serious trouble.\n\n"
+        "What breaks here is different and much narrower. Public-key "
+        "cryptography of the sort chains use is not built on a search being "
+        "long; it is built on a specific piece of arithmetic having no shortcut. "
+        "In 1994 Peter Shor found the shortcut. It works only on a quantum "
+        "machine, and it works only on problems with a hidden repeating "
+        "structure - which is exactly what these keys have and what a random "
+        "search does not.\n\n"
+        "The machine puts a register into a state that carries every candidate "
+        "at once, and then - this is the part with no everyday counterpart - "
+        "arranges the arithmetic so that the wrong candidates cancel each other "
+        "out, the way two waves meeting out of step leave flat water. What "
+        "survives is not the answer. It is a pattern, and the answer is read "
+        "off the spacing of that pattern by ordinary arithmetic afterwards.\n\n"
+        "So the run below measures a pair of numbers. They are not the key. "
+        "They stand in a fixed relation to it, and one division recovers it.\n");
+
     printf("  %u qubits: %u counting in two registers, %u holding a point.\n",
            2u * m + w, 2u * m, w);
     printf("  %llu amplitudes, %.1f MB.\n\n",
@@ -406,6 +578,11 @@ int main(int argc, char **argv)
         const uint64_t inverse = x == 0u ? 0u : mod_inverse(x, GROUP_N);
         if (inverse == 0u) {
             printf("   x has no inverse mod %u, try again\n", GROUP_N);
+            say("\nEvery measurement carries the key, but only about half of "
+                "them let it be extracted - the division needed does not exist "
+                "for the other half. Nothing has gone wrong; the answer is "
+                "simply unreadable this time, and the machine is asked again. "
+                "An attacker has as many attempts as they care to take.\n\n");
             continue;
         }
 
@@ -434,6 +611,25 @@ int main(int argc, char **argv)
 
     const signature forgery = sign(found, 29u, forged, public_key);
 
+    say("The private key has been rebuilt from public information alone. Here "
+        "is the file again, reconstructed - not recovered from a backup, not "
+        "extracted from a device, but derived:\n");
+    if (explaining()) {
+        printf("    recovered.pem\n");
+        write_key_pem(stdout, "      ", found, public_key, 1);
+        printf("\n");
+    }
+    if (dir != NULL) {
+        char path[512];
+        (void)snprintf(path, sizeof path, "%s/recovered.pem", dir);
+        FILE *f = fopen(path, "wb");
+        if (f != NULL) {
+            write_key_pem(f, NULL, found, public_key, 1);
+            (void)fclose(f);
+            printf("  written to %s\n\n", path);
+        }
+    }
+
     printf("  recovered k   %" PRIu64 "   (the real one was %" PRIu64 ")\n",
            found, secret);
     printf("  new message   \"%s\"\n", forged);
@@ -442,6 +638,35 @@ int main(int argc, char **argv)
     printf("\n  verified against the *original* public key (%u, %u): %s\n",
            public_key.x, public_key.y,
            verify(public_key, forged, forgery) ? "ACCEPTED" : "rejected");
+
+    note("What that acceptance means",
+         "This is the sentence to take away, and it is worth reading slowly.\n\n"
+         "The forged signature is not a copy of the real one, and not a replay "
+         "of an old transaction. It is a new signature, on a document the owner "
+         "never saw, and it is not detectably different from a genuine one - "
+         "because there is nothing to detect. It is genuine. It was made with "
+         "the same key, by the same arithmetic, and it passes the same check "
+         "for the same reason.\n\n"
+         "No forensic examination distinguishes the two. There is no forgery to "
+         "find, in the sense an expert would look for one. The check that was "
+         "supposed to prove authorship now proves only that somebody had the "
+         "key, and the assumption that this meant the owner is what has "
+         "collapsed.\n\n"
+         "Two consequences follow that are not technical.\n\n"
+         "The first is that non-repudiation goes both ways once this is "
+         "possible. It is not only that an attacker can sign as the owner; it "
+         "is that an owner can afterwards deny a genuine signature and be "
+         "right to point out that anyone could have made it. A scheme that can "
+         "be forged cannot convict and cannot exonerate.\n\n"
+         "The second concerns records already written. A signature made today "
+         "does not become false when the scheme is broken in twenty years, but "
+         "it does stop being evidence, because from that point on it could have "
+         "been made by anyone. What preserves it is not the signature - it is "
+         "the ledger itself: an entry fixed in an ordered, replicated, "
+         "timestamped record that thousands of parties held before the break. "
+         "The chain outlives the cryptography that was originally used to "
+         "authorise entries in it, and that is an argument for timestamping "
+         "and for keeping the history, not for panic.");
 
     pause_here(interactive, "the part that matters");
 
@@ -480,6 +705,51 @@ int main(int argc, char **argv)
     printf("  not a redesign. What does not help is panic, and what does not\n");
     printf("  help either is pretending a 6-bit key falling over in two seconds\n");
     printf("  means anything about a 253-bit one.\n\n");
+
+    note("The honest version of the timeline",
+         "Nobody can give a date, and anybody who gives one confidently is "
+         "selling something. What can be said is what the gap consists of, "
+         "which is more useful than a year.\n\n"
+         "A machine that does this needs on the order of two thousand qubits "
+         "that stay correct for the length of a long computation. Today's "
+         "qubits do not: they hold their value for a fraction of a second and "
+         "are wrong often enough that a calculation this long would be noise "
+         "well before it finished. The fix for that is known - error "
+         "correction, where many unreliable physical qubits are combined into "
+         "one reliable logical one - and at present rates it costs somewhere "
+         "between a thousand and ten thousand physical qubits per logical one. "
+         "That is the multiplier between the machines that exist and the "
+         "machine in the last column of that table.\n\n"
+         "So the estimate depends on engineering that has not been done, at a "
+         "cost that is itself an estimate. Published forecasts by serious "
+         "people range from about ten years to about thirty, and the honest "
+         "summary is that the range is that wide because nobody knows.");
+
+    note("What actually follows from this",
+         "Four things, in the order they matter.\n\n"
+         "Encryption and signatures are exposed differently, and conflating "
+         "them causes bad decisions. Encrypted data can be copied today and "
+         "opened whenever the machine arrives - so anything that must stay "
+         "confidential for decades is already at risk now, today, before any "
+         "such machine exists. Signatures do not work that way: a signature "
+         "cannot be forged before the machine exists. The exposure there is "
+         "keys still in use when it does.\n\n"
+         "The replacement already exists. Signature schemes believed to resist "
+         "this were standardised in 2024, after an eight-year public "
+         "competition. This is not research waiting to happen; it is a "
+         "component available to be fitted.\n\n"
+         "The hard part is migration, not mathematics. Keys are in wallets, "
+         "hardware devices, backups and printed sheets held by people who will "
+         "not all be reachable. New signatures are larger and slower, which "
+         "changes formats and costs. For a ledger, the question worth asking "
+         "now is not which algorithm - it is whether the system can change "
+         "algorithm at all without rewriting its history. That property has a "
+         "name, crypto-agility, and it is cheap to design in and expensive to "
+         "retrofit.\n\n"
+         "And the claim to resist, in both directions: quantum computing will "
+         "not quietly end blockchains, and neither is this nothing. It is a "
+         "known, dated, fixable dependency in one component, with a "
+         "replacement on the shelf and a migration nobody has done yet.");
 
     return 0;
 }

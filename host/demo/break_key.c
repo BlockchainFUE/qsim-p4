@@ -38,6 +38,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "explain.h"
+#include "pem.h"
 #include "qsim.h"
 #include "qsim_platform.h"
 
@@ -91,71 +93,9 @@ static unsigned bits_of(uint64_t n)
 /*
  * A real PKCS#1 key file, DER inside base64. Small enough to be absurd and
  * well-formed enough that openssl reads it without complaint, which is the
- * point: the audience sees the same file format their servers use.
+ * point: the audience sees the same file format their servers use. The DER and
+ * base64 themselves live in pem.c, shared with the elliptic-curve demo.
  */
-
-typedef struct {
-    unsigned char b[512];
-    size_t n;
-} buffer;
-
-static void put(buffer *out, unsigned char c)
-{
-    if (out->n < sizeof out->b) {
-        out->b[out->n++] = c;
-    }
-}
-
-/* A DER INTEGER, with the leading zero DER wants when the top bit is set. */
-static void der_integer(buffer *out, uint64_t v)
-{
-    unsigned char digits[9];
-    size_t n = 0u;
-
-    do {
-        digits[n++] = (unsigned char)(v & 0xFFu);
-        v >>= 8;
-    } while (v != 0u);
-
-    const int pad = (digits[n - 1u] & 0x80u) != 0u;
-
-    put(out, 0x02);
-    put(out, (unsigned char)(n + (size_t)pad));
-    if (pad) {
-        put(out, 0x00);
-    }
-    while (n-- > 0u) {
-        put(out, digits[n]);
-    }
-}
-
-static void der_sequence(buffer *out, const buffer *body)
-{
-    put(out, 0x30);
-    put(out, (unsigned char)body->n);
-    for (size_t i = 0; i < body->n; ++i) {
-        put(out, body->b[i]);
-    }
-}
-
-static void base64_line(FILE *f, const unsigned char *data, size_t n)
-{
-    static const char *ALPHABET =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    for (size_t i = 0; i < n; i += 3u) {
-        const unsigned char a = data[i];
-        const unsigned char b = i + 1u < n ? data[i + 1u] : 0u;
-        const unsigned char c = i + 2u < n ? data[i + 2u] : 0u;
-        const uint32_t triple = ((uint32_t)a << 16) | ((uint32_t)b << 8) | c;
-
-        fputc(ALPHABET[(triple >> 18) & 63u], f);
-        fputc(ALPHABET[(triple >> 12) & 63u], f);
-        fputc(i + 1u < n ? ALPHABET[(triple >> 6) & 63u] : '=', f);
-        fputc(i + 2u < n ? ALPHABET[triple & 63u] : '=', f);
-    }
-    fputc('\n', f);
-}
 
 typedef struct {
     uint64_t p, q, n, e, d;
@@ -163,7 +103,7 @@ typedef struct {
 
 static void write_private_pem(const char *path, const rsa_key *k)
 {
-    buffer body = {{0}, 0u};
+    der_buffer body = {{0}, 0u};
     der_integer(&body, 0u); /* version */
     der_integer(&body, k->n);
     der_integer(&body, k->e);
@@ -174,35 +114,31 @@ static void write_private_pem(const char *path, const rsa_key *k)
     der_integer(&body, k->d % (k->q - 1u));
     der_integer(&body, mod_inverse(k->q % k->p, k->p));
 
-    buffer der = {{0}, 0u};
+    der_buffer der = {{0}, 0u};
     der_sequence(&der, &body);
 
     FILE *f = fopen(path, "wb");
     if (f == NULL) {
         return;
     }
-    fprintf(f, "-----BEGIN RSA PRIVATE KEY-----\n");
-    base64_line(f, der.b, der.n);
-    fprintf(f, "-----END RSA PRIVATE KEY-----\n");
+    pem_write(f, NULL, "RSA PRIVATE KEY", &der);
     (void)fclose(f);
 }
 
 static void write_public_pem(const char *path, const rsa_key *k)
 {
-    buffer body = {{0}, 0u};
+    der_buffer body = {{0}, 0u};
     der_integer(&body, k->n);
     der_integer(&body, k->e);
 
-    buffer der = {{0}, 0u};
+    der_buffer der = {{0}, 0u};
     der_sequence(&der, &body);
 
     FILE *f = fopen(path, "wb");
     if (f == NULL) {
         return;
     }
-    fprintf(f, "-----BEGIN RSA PUBLIC KEY-----\n");
-    base64_line(f, der.b, der.n);
-    fprintf(f, "-----END RSA PUBLIC KEY-----\n");
+    pem_write(f, NULL, "RSA PUBLIC KEY", &der);
     (void)fclose(f);
 }
 
@@ -392,8 +328,11 @@ int main(int argc, char **argv)
             dir = argv[++i];
         } else if (i + 1 < argc && strcmp(argv[i], "--message") == 0) {
             typed = argv[++i];
+        } else if (strcmp(argv[i], "--explain") == 0) {
+            explain_enable();
         } else {
             printf("usage: break_key [--key p q] [--message TEXT] [--dir D] "
+                   "[--explain] "
                    "[--pause]\n");
             return 2;
         }
@@ -430,7 +369,28 @@ int main(int argc, char **argv)
 
     /* -- 1. a key ---------------------------------------------------------- */
 
+    say("\nWhat follows is a message being read by somebody who does not have "
+        "the key to it - not by guessing the key, and not by exploiting a "
+        "mistake, but by undoing the arithmetic the key was built from.\n\n"
+        "The key here is eight bits, which is small enough to be absurd, and "
+        "the last section is about the distance between it and a real one. The "
+        "reason to watch it anyway is that nothing in the method depends on the "
+        "size. Only the time does.\n");
+
     printf("\n=== 1. A key pair ===\n\n");
+
+    say("Encryption of this kind uses two keys instead of one. Anybody may "
+        "have the public key and use it to lock something; only the holder of "
+        "the private key can unlock it. That asymmetry is what lets two parties "
+        "who have never met exchange something in confidence, and it is the "
+        "foundation of essentially every secure connection in use.\n\n"
+        "The two keys are built from a pair of prime numbers multiplied "
+        "together. The product is published; the primes are the secret. "
+        "Multiplying two large primes is instant. Recovering them from the "
+        "product - factoring - is the problem nobody has solved quickly on an "
+        "ordinary computer in three hundred years of trying.\n\n"
+        "Note what the security rests on: not a proof that factoring is "
+        "impossible, but the absence of a known shortcut.\n\n");
     write_private_pem(private_path, &key);
     write_public_pem(public_path, &key);
 
@@ -439,11 +399,25 @@ int main(int argc, char **argv)
     printf("\n  It is a real PKCS#1 file, %u-bit modulus. Try it:\n", width);
     printf("      openssl rsa -in %s -text -noout\n", private_path);
 
+    say("\nThat is not a mock-up. It is the format every server uses, and "
+        "openssl reads it without complaint; the only unusual thing about it "
+        "is how few characters sit between the two lines. A real key file is "
+        "this, forty lines long.\n");
+
     pause_here(interactive, "encrypt something");
 
     /* -- 2. a message ------------------------------------------------------ */
 
     printf("\n=== 2. A message ===\n\n");
+
+    say("One more thing has to be said about what follows, because it is the "
+        "second shortcut in this program. The message is encrypted one "
+        "character at a time, which real encryption never does: it means the "
+        "same letter always produces the same number, so the result could be "
+        "solved as a newspaper puzzle without any of this. It is done that way "
+        "here because a key this small cannot hold anything bigger, and it "
+        "changes nothing about the step being demonstrated - the key is still "
+        "recovered from the public information alone.\n\n");
 
     char message[128];
     if (typed != NULL) {
@@ -464,7 +438,7 @@ int main(int argc, char **argv)
     const size_t length = strlen(message);
     uint64_t cipher[128];
 
-    printf("\n  plaintext   %s\n", message);
+    printf("  plaintext   %s\n", message);
     printf("  ciphertext  ");
     for (size_t i = 0; i < length; ++i) {
         const unsigned char c = (unsigned char)message[i];
@@ -494,7 +468,29 @@ int main(int argc, char **argv)
 
     /* -- 4. the quantum part ----------------------------------------------- */
 
+    say("\nThis is the situation the rest of the demonstration takes place "
+        "in, and it is worth being precise about it. Nothing has been stolen. "
+        "Nobody has been careless. The attacker has the ciphertext, which they "
+        "may have copied off a wire, and the public key, which was published "
+        "on purpose. That is all, and it is all they will get.\n");
+
     printf("\n=== 4. Factoring %" PRIu64 " ===\n\n", key.n);
+
+    say("A quantum computer does not try every key quickly. That is the common "
+        "explanation and it is wrong; against a plain search these machines "
+        "offer little, which is why the encryption that protects a disk or a "
+        "connection is not in serious trouble.\n\n"
+        "What breaks is narrower. This kind of key is not protected by a search "
+        "being long - it is protected by one specific piece of arithmetic "
+        "having no known shortcut, and in 1994 Peter Shor found the shortcut. "
+        "It needs a quantum machine, and it works only on problems with a "
+        "hidden repeating structure. Factoring has one; a random search does "
+        "not.\n\n"
+        "The machine below puts a register into a state carrying every "
+        "candidate at once and then arranges the arithmetic so the wrong ones "
+        "cancel each other out, the way two waves meeting out of step leave "
+        "flat water. What is left is a repeating pattern, and the factors come "
+        "out of its spacing by school arithmetic afterwards.\n");
     printf("  %u qubits: %u counting, %u work.\n", 3u * width, 2u * width, width);
     printf("  %llu amplitudes, %.1f MB of state.\n\n",
            (unsigned long long)(UINT64_C(1) << (3u * width)),
@@ -594,6 +590,25 @@ int main(int argc, char **argv)
 
     /* -- 7. the part that matters ------------------------------------------ */
 
+    note("What this does and does not mean",
+         "The message was recovered without the key ever being present, from "
+         "material that was public or interceptable. The mechanism that was "
+         "supposed to make that impossible did not fail, was not "
+         "misconfigured, and was not attacked in any sense a security team "
+         "would recognise. It was computed around.\n\n"
+         "For confidential data this has a consequence that signatures do not "
+         "share, and it is the one worth taking away. An encrypted message "
+         "copied today can be kept and opened on the day such a machine "
+         "exists. So anything that must stay secret for ten or twenty years - "
+         "medical records, legal files, state and commercial secrets - is "
+         "exposed now, today, before any such machine is built, if somebody is "
+         "willing to store it and wait. The practice has a name in the "
+         "literature: harvest now, decrypt later.\n\n"
+         "That is why the timeline for encryption is not the same as the "
+         "timeline for the machine. The question is not when it arrives, it is "
+         "how long the data has to stay secret - and if those two periods "
+         "overlap, the problem is a present one.");
+
     printf("\n=== 7. Before anyone panics ===\n\n");
     printf("  That was a %u-bit key, and the oracle was a lookup table: the\n", width);
     printf("  multiplication was applied as a permutation instead of being built\n");
@@ -603,8 +618,8 @@ int main(int argc, char **argv)
     printf("    this demo (%3u bits)                  %3u          %6.1f MB\n",
            width, 3u * width,
            (double)(UINT64_C(1) << (3u * width)) * 8.0 / 1048576.0);
-    printf("    RSA-2048                           ~4 100        10^1226 GB\n");
-    printf("    secp256k1 (bitcoin)                ~2 330         10^693 GB\n\n");
+    printf("    RSA-2048                           ~4100        10^1226 GB\n");
+    printf("    secp256k1 (bitcoin)                ~2330         10^693 GB\n\n");
     printf("  Logical qubits: with today's error rates each one needs a thousand\n");
     printf("  to ten thousand physical ones. And this simulator passes the count\n");
     printf("  of atoms in the Earth at 163 qubits.\n\n");
