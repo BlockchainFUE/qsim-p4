@@ -692,6 +692,33 @@ Worth adding, because it puts the 65x in proportion: `circuits/shor15.qasm` fact
 arithmetic circuit. His `modarith.qcl` needs 22 qubits for what a specialised circuit does in
 8. How the circuit is written dominates how the state is stored.
 
+### Where the sparse simulator wins outright
+
+Factoring 15 is a 65x difference. Factoring **1023** is not a difference of degree:
+
+| | original `qcl` | this simulator |
+|---|---|---|
+| result | `1023 = 33 * 31`, period 10 | refuses |
+| time | **44 minutes** | - |
+| memory | **1.2 MB** | 36 petabytes would be needed |
+
+His Shor asks for `reg1[2*width]` and `reg2[width]` with width = 10, and the modular
+arithmetic takes about `2*width+2` more: **around 52 qubits**. A dense state vector of 52
+qubits is 4.5e15 amplitudes, which is 36 PB in single precision. `QSIM_MAX_QUBITS` caps this
+simulator at 30, and 30 is already 8.6 GB.
+
+The state it is holding is 2^20 non-zero amplitudes in a space of 2^52 - a density of 2e-10 -
+and his map holds them in 1.2 MB. There is no constant factor that closes that gap, and no
+amount of work on the kernel would: a dense simulator is a machine that spends 2^n on every
+gate whatever the state contains, and that is the whole of the trade.
+
+It is worth being precise about what this does and does not say. It says a sparse
+representation is the right one for *structured* circuits, which is most of the famous
+algorithms. It does not say it is the right one here: the P4 has 32 MB of PSRAM and no
+virtual memory, and the number this project cares about is how many qubits fit in a fixed
+allocation with a predictable sweep - 21, measurably, whatever the circuit does with them. A
+sparse backend would be a good second simulator and a bad only one.
+
 ### The representation everything rests on
 
 The interpreter does not apply gates. It *emits* operations, each one a 2x2 matrix, a target
