@@ -664,6 +664,34 @@ matrix and tensor shapes; `include`, which is parsed and skipped, so a file that
 must be given to `qcl_check` alongside it; `extern` declarations, skipped so that calling one
 reports an unknown routine rather than an empty body.
 
+### Against the original interpreter, on speed
+
+Oemer's own `qcl` binary factors 15 in **0.06 s**; this interpreter takes **3.9 s** on the same
+program. About 65x, and the reason is architectural rather than sloppy.
+
+His simulator is sparse - it holds a map from basis state to amplitude, which is why it can
+offer 64 qubits at startup. Measured on the state his Shor actually builds, after the
+Hadamards and the modular exponentiation: **256 non-zero amplitudes out of 4,194,304**, or
+0.006%. He touches 256 terms per gate where this kernel touches 4.2M, a factor of 16,384.
+
+That he is only 65x faster overall says the rest: per amplitude this kernel is roughly 250x
+faster than his is per term, since a term of his is a hash lookup and an allocation where one
+of ours is two loads and two stores. **The crossover is about one non-zero amplitude in 250.**
+Below that a sparse representation wins, and Shor sits far below it; above it - a random
+circuit, anything after a Hadamard on every qubit, a Fourier transform of dense data - dense
+wins by the same 250x, and its time and memory are the same on every input rather than
+depending on what the circuit did.
+
+Dense is the right choice for what this project is for, and the reason is the target rather
+than the benchmark: a fixed allocation, no heap traffic in the gate loop, and a sweep that
+streams from PSRAM. A sparse backend would be a different simulator, not a faster one.
+
+Worth adding, because it puts the 65x in proportion: `circuits/shor15.qasm` factors the same
+15 in **19 microseconds**, three thousand times faster than his run, because multiplication by
+7 mod 15 is written as the bit rotation it is rather than assembled from a general modular
+arithmetic circuit. His `modarith.qcl` needs 22 qubits for what a specialised circuit does in
+8. How the circuit is written dominates how the state is stored.
+
 ### The representation everything rests on
 
 The interpreter does not apply gates. It *emits* operations, each one a 2x2 matrix, a target
