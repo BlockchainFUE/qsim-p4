@@ -301,8 +301,8 @@ int main(int argc, char **argv)
     printf("  a real one.\n\n");
     printf("    key                     qubits needed    to simulate it here\n");
     printf("    RSA-15 (this demo)                  8               2 KB\n");
-    printf("    RSA-2048                       ~4 100        10^1226 GB\n");
-    printf("    secp256k1 (bitcoin)            ~2 330         10^693 GB\n");
+    printf("    RSA-2048                       ~4100        10^1226 GB\n");
+    printf("    secp256k1 (bitcoin)            ~2330         10^693 GB\n");
     printf("\n");
     printf("  The middle column is qubits on a real machine, from the published\n");
     printf("  resource estimates, and it is logical qubits: with today's error\n");

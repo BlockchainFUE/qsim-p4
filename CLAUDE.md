@@ -798,6 +798,67 @@ more controls reach the masked sweep.
 from its element-by-element definition, for every mask and every target at up to 5 qubits,
 agreeing to 4.5e-08.
 
+## The demonstrations
+
+Three programs under `host/demo/`, written to be run in front of an audience rather than to be
+tested. They exist because "quantum computers will kill blockchain" is said often enough to
+deserve an answer with numbers in it, and the answer is more convincing when the toy version
+actually falls over on stage.
+
+| program | what it breaks | qubits | state |
+|---|---|---|---|
+| `break_rsa` | N = 15, via `circuits/shor15.qasm` | 8 | 2 KB |
+| `break_key` | a real 8-bit RSA key in PKCS#1 PEM, message typed in | 12 | 32 KB |
+| `break_ecc` | a 6-bit key on an Edwards curve, then forges a signature | 18 | 2 MB |
+
+`break_ecc` is the one for a blockchain audience, because encryption is not what a chain rests
+on. It builds a key pair on **-x^2 + y^2 = 1 + d*x^2*y^2 mod 61** with d = 8 and G = (1, 28) - the
+Ed25519 equation over a 6-bit prime - signs a transaction with a Schnorr signature, destroys
+the private key, recovers it from the public one, and then signs a *different* transaction
+that the original public key verifies.
+
+The discrete logarithm uses two counting registers over |a>|b>|aG + bP>. The order of G is 64,
+a power of two, so the phase estimation is exact: every outcome satisfies **y = k*x mod 64**,
+and the half of them whose x is invertible give k = y*x^-1 in one division. Measured, over
+k = 0, 1, 5, 13, 20, 29, 37, 42, 47 and 63: recovered every time, in 0.02 s per run.
+
+The seed is fixed, and chosen so that the first run lands on an outcome that says nothing and
+the second one lands. That is not stage management of the result - the marginal distribution
+of x is uniform and independent of k, so the sequence of measured x is the same whatever key
+is being attacked, and only the count of runs is being chosen. Showing one wasted run is worth
+the six seconds: half of them are wasted, and that is the algorithm rather than a fault.
+`--seed` overrides it.
+
+Two things are deliberately not hidden, and both are said in the program's output:
+
+- **The oracle is a table.** Adding a fixed point is a permutation of the group, so it is
+  applied as one through `qsim_apply_perm` instead of being built from gates. No real machine
+  has that shortcut, and it is where most of the 2303 qubits of a real Ed25519 attack go.
+- **The work register indexes points by coordinate, not by discrete logarithm.** The table is
+  sorted by (x, y). This is the part that would be cheating if it were done the other way:
+  indexing by exponent would need k to build the oracle that finds k. The permutations are
+  computed by adding points, and the second register's steps come from P's coordinates alone.
+
+The closing table counts qubits two ways, and keeping them apart is the whole point of it -
+one number in a "qubits needed" column that mixes the two is the thing an audience cannot
+read:
+
+| key size | this demo, table oracle | a real machine, circuit oracle |
+|---|---|---|
+| 6-bit | 18 qubits, 2 MB | ~70 qubits, 9 ZB |
+| 253-bit (Ed25519) | no such table | ~2303 qubits, 10^685 GB |
+| 256-bit (secp256k1) | no such table | ~2330 qubits, 10^693 GB |
+
+The right column is 9n + 2*ceil(log2 n) + 10 for an n-bit key (Roetteler and others), and 2^q
+amplitudes at eight bytes for what simulating it would cost here. The 9n is the shape of the
+problem: a point is two n-bit coordinates, and adding two points in superposition needs about
+nine n-bit registers of working space, because nothing can be discarded - only uncomputed.
+
+The first row is the one worth pointing at. At *six bits* the version without the lookup table
+is already 70 qubits, which is nine zettabytes to simulate. So the left column is not a small
+version of the right one; it is a different machine that happens to give the right answer at
+this size. Both columns are arithmetic, computed rather than recalled.
+
 ## Memory budget (target, not yet measured)
 
 | Qubits | Amplitudes | Bytes | Expected location |

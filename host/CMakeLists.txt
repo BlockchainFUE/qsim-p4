@@ -301,6 +301,14 @@ add_executable(break_key demo/break_key.c)
 target_link_libraries(break_key PRIVATE qsim_core)
 target_compile_options(break_key PRIVATE ${QSIM_TEST_WARNINGS})
 
+# The same demonstration against an elliptic curve, which is the one that
+# concerns a chain: signatures rather than encryption. Recovers a private key
+# from a published public one and forges a transaction with it.
+
+add_executable(break_ecc demo/break_ecc.c)
+target_link_libraries(break_ecc PRIVATE qsim_core)
+target_compile_options(break_ecc PRIVATE ${QSIM_TEST_WARNINGS})
+
 add_executable(break_rsa demo/break_rsa.c)
 target_link_libraries(break_rsa PRIVATE qasm_parser)
 target_compile_options(break_rsa PRIVATE ${QSIM_TEST_WARNINGS})
