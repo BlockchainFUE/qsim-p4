@@ -299,6 +299,54 @@ static void test_bell_pair(void)
     qsim_free(s);
 }
 
+/*
+ * CNot's control operand controls on all of its qubits at once, which is QCL's
+ * rule and not the elementwise broadcast the OpenQASM parser uses. It is the
+ * difference between a Toffoli and two CNOTs, and this parser had it wrong
+ * until Oemer's library was run through it.
+ */
+static void test_cnot_controls_on_the_whole_register(void)
+{
+    capture out;
+    qcl_error err;
+
+    qsim_state *s = run_state(
+        "qureg c[2];\n"
+        "qureg t[1];\n"
+        "Not(c[0]);\n"
+        "CNot(t, c);\n"      /* only one control set: nothing happens */
+        "Not(c[1]);\n"
+        "CNot(t, c);\n",     /* both set: t flips */
+        3u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    /* c = 11, t = 1, so the state is |111>. */
+    QT_EXPECT_NEAR(qsim_probability(s, 7u), 1.0, 1e-6);
+    qsim_free(s);
+}
+
+/* V puts a phase on the all-ones state of its register and nothing else. */
+static void test_v_phases_the_all_ones_state(void)
+{
+    capture out;
+    qcl_error err;
+
+    qsim_state *s = run_state(
+        "qureg q[2];\n"
+        "H(q);\n"
+        "V(pi, q);\n",
+        2u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    /* Only |11> picks up the minus sign, so all four stay equally likely. */
+    for (uint64_t i = 0; i < 4u; ++i) {
+        QT_EXPECT_NEAR(qsim_probability(s, i), 0.25, 1e-6);
+    }
+    QT_EXPECT_NEAR(qsim_re(s)[3], -0.5, 1e-6);
+    QT_EXPECT_NEAR(qsim_re(s)[0], 0.5, 1e-6);
+    qsim_free(s);
+}
+
 static void test_slicing_and_concatenation(void)
 {
     capture out;
@@ -459,7 +507,8 @@ static void test_rejections(void)
     REJECT("H(q);\n", 2u, "'q' is not defined");
     REJECT("const int i = 1;\ni = 2;\n", 0u, "constant");
     REJECT("int i = 1;\nint i = 2;\n", 0u, "already declared");
-    REJECT("qureg q[2];\nCNot(q[0], q[0]);\n", 2u, "twice at once");
+    REJECT("qureg q[2];\nCNot(q[0], q[0]);\n", 2u,
+           "both a target and a control");
     REJECT("operator op(qureg q) { measure q; }\nqureg r[1];\nop(r);\n", 2u,
            "cannot measure");
     REJECT("qufunct f(quconst a) { X(a); }\nqureg q[1];\nf(q);\n", 2u,
@@ -501,7 +550,7 @@ static void test_inverse_undoes(void)
         "  CNot(r[1], r[0]);\n"
         "  Rz(0.7, r[1]);\n"
         "  T(r[0]);\n"
-        "  CPhase(0.3, r[2], r[1]);\n"
+        "  CPhase(0.3, r[2] & r[1]);\n"
         "}\n"
         "qureg q[3];\n"
         "prep(q);\n"
@@ -763,6 +812,8 @@ int main(void)
     QT_RUN(test_scoping);
     QT_RUN(test_superposition);
     QT_RUN(test_bell_pair);
+    QT_RUN(test_cnot_controls_on_the_whole_register);
+    QT_RUN(test_v_phases_the_all_ones_state);
     QT_RUN(test_slicing_and_concatenation);
     QT_RUN(test_measure_and_reset);
     QT_RUN(test_toffoli_and_swap);

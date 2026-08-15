@@ -75,6 +75,17 @@ typedef void (*qcl_output_fn)(void *ctx, const char *line);
  */
 qcl_program *qcl_parse(const char *text, size_t len, qcl_error *err);
 
+/*
+ * The same, reading from a file, and resolving `include "name";` against the
+ * directory of the file that asked for it - trying both the name as written and
+ * the name with .qcl appended, since Oemer's library writes it both ways.
+ *
+ * A file is included once however many times it is named, which is what stops
+ * the reference library's diamond - test includes shor and grover, shor
+ * includes modarith, modarith includes primes - from declaring anything twice.
+ */
+qcl_program *qcl_parse_file(const char *path, qcl_error *err);
+
 void qcl_free(qcl_program *p);
 
 /* -- running -------------------------------------------------------------- */

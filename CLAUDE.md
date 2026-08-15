@@ -612,6 +612,21 @@ language it claims to implement. Pointed at the reference distribution's library
 went from **0 of 10 files to 9 of 10**, 7 of which also run. `linalg.qcl` is the one left, and
 it needs complex vectors, matrices and rank-3 tensors - a type system, not a syntax gap.
 
+Parsing is a weak claim, so the check goes further: **`shor.qcl` factors 15 into 3 and 5, and
+`grover.qcl` finds the number it was asked for**, both unmodified, both through `include`, on
+this simulator. That is Oemer's code computing Oemer's answers:
+
+```
+chosen random x = 7
+measured 132 , approximation for 0.515625 is 1 / 2
+possible period is 2
+7 ^ 1 + 1 mod 15 = 8 , 7 ^ 1 - 1 mod 15 = 6
+15 = 3 * 5
+```
+
+His own `test.qcl` asks for `shor(255)`, which needs about thirty qubits and eight gigabytes,
+which is why the sizes here are 15 and 5.
+
 Everything below was found that way, by running somebody else's code, and none of it would
 have been found by writing more tests of our own:
 
@@ -624,12 +639,20 @@ have been found by writing more tests of our own:
 | `if (a or b) and c {` has no delimiting parentheses | a leading `(` was eaten as one, so the condition ended in the wrong place |
 | `set` is a keyword only when a space follows it | a keyword always, which rejects the library's own `qufunct set(int n, qureg q)` |
 | `cond` is a *value* inside a conditional routine: the qubits it is conditioned on | a keyword with no meaning |
-| `mod`, `xor`, `exit`, `break`, `int(x)`, `bit(n,i)`, `random()` | absent |
+| `mod`, `xor`, `exit`, `break`, `int(x)`, `bit(n,i)`, `random()`, `gcd` | absent |
+| do-until is `{ block } until c;`, with the block first | the condition came first, so a block followed by `until` parsed as a block and then a loop with an empty body - which spins forever, and did |
+| `CNot(t, c)` controls on *every* qubit of c at once | an elementwise broadcast, which is two CNOTs where QCL means a Toffoli |
+| `V(phi, q)` phases the all-ones state of q, and is the only phase gate QCL needs built in - `Phase` and `CPhase` are defined on top of it in `default.qcl`, using `cond` | a three-argument `CPhase` of this parser's own invention |
+| an integer to an integer power is an integer | always a real, so `a/2^i mod 2` became real division and then a `mod` on a real |
+| `log(n, b)` takes a base | one argument, the natural logarithm |
+| `quconst` belongs to the *binding*: `qureg s=sel;` deliberately launders it, and the promise is checked where an argument is passed | the qubits themselves were marked, which refuses `modarith.qcl` outright |
 
-The one that matters most is the fifth. `if (a or b) and c` parsed as a condition of `a or b`
-followed by rubbish, which is a bug that produces a *plausible parse of a different program* -
-and no test written against this parser's own idea of the grammar would ever have produced
-that line.
+Two of those deserve naming. `if (a or b) and c` parsed as a condition of `a or b` followed by
+rubbish - a *plausible parse of a different program*, which no test written against this
+parser's own idea of the grammar would ever have produced. And the `until` form meant that
+Oemer's Shor retry loop parsed cleanly and then span forever; what caught it was the
+interpreter's runaway-loop guard, which existed because a hundred million iterations of
+anything is a bug - so a guard put in for one reason paid for itself in another.
 
 Still unsupported, and refused by name rather than by syntax error: `complex` and the vector,
 matrix and tensor shapes; `include`, which is parsed and skipped, so a file that needs another

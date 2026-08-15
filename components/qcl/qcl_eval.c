@@ -202,8 +202,12 @@ static flow fail_at(interp *in, const qcl_node *n, const char *fmt, ...)
     va_end(ap);
 
     if (!in->failed) {
-        qcl_set_error(in->err, n != NULL ? n->line : 0u,
-                      n != NULL ? n->column : 0u, "%s", buf);
+        if (n != NULL && n->file != NULL) {
+            qcl_set_error(in->err, n->line, n->column, "%s: %s", n->file, buf);
+        } else {
+            qcl_set_error(in->err, n != NULL ? n->line : 0u,
+                          n != NULL ? n->column : 0u, "%s", buf);
+        }
         in->failed = 1;
     }
     return FLOW_ERROR;
@@ -499,7 +503,8 @@ static void mat_set(qs_real m[8], qs_real a_re, qs_real a_im, qs_real b_re,
 typedef enum {
     G_H, G_NOT, G_Y, G_Z, G_S, G_SDG, G_T, G_TDG,
     G_RX, G_RY, G_RZ, G_PHASE,
-    G_CNOT, G_CPHASE, G_SWAP, G_TOFFOLI
+    G_CNOT, G_CPHASE, G_SWAP, G_TOFFOLI,
+    G_V /* a phase on the all-ones state of a register */
 } builtin_gate;
 
 static void gate_matrix(builtin_gate g, qs_real theta, qs_real m[8])
@@ -538,6 +543,7 @@ static void gate_matrix(builtin_gate g, qs_real theta, qs_real m[8])
     }
     case G_PHASE:
     case G_CPHASE:
+    case G_V:
         mat_set(m, one, z, z, z, z, z, QS_COS(theta), QS_SIN(theta));
         return;
     case G_SWAP:
@@ -635,6 +641,22 @@ static flow eval_binary(interp *in, const qcl_node *n, qcl_value *out)
                               "no complex arithmetic to back them");
     }
 
+    /* xor is a boolean operator like and and or, and unlike them it cannot
+     * short-circuit - both sides are always needed. Evaluating it here rather
+     * than with the arithmetic is what lets it take booleans, which is what
+     * Oemer's modular adder passes it. */
+    if (n->subkind == T_KW_XOR) {
+        qcl_value rhs;
+        const int left = truthy(&a);
+        value_dispose(&a);
+        if (eval_expr(in, n->b, &rhs) == FLOW_ERROR) {
+            return FLOW_ERROR;
+        }
+        *out = value_bool(left != truthy(&rhs));
+        value_dispose(&rhs);
+        return FLOW_NORMAL;
+    }
+
     if (n->subkind == T_KW_AND || n->subkind == T_KW_OR) {
         const int left = truthy(&a);
         value_dispose(&a);
@@ -729,9 +751,6 @@ static flow eval_binary(interp *in, const qcl_node *n, qcl_value *out)
             *out = value_real(x / y);
         }
         return FLOW_NORMAL;
-    case T_KW_XOR:
-        *out = value_bool(truthy(&a) != truthy(&b));
-        return FLOW_NORMAL;
     case T_KW_MOD:
     case T_PERCENT:
         if (!both_int) {
@@ -743,6 +762,41 @@ static flow eval_binary(interp *in, const qcl_node *n, qcl_value *out)
         *out = value_int(a.i % b.i);
         return FLOW_NORMAL;
     case T_CARET:
+        /*
+         * An integer raised to a non-negative integer stays an integer, which
+         * QCL relies on constantly: `a/2^i mod 2` walks the bits of a number,
+         * and a real 2^i turns that into real division and then a mod on a
+         * real. A real base or a negative exponent gives a real, as it must.
+         */
+        if (both_int && b.i >= 0) {
+            int64_t acc = 1;
+            int64_t base = a.i;
+            int64_t e = b.i;
+            int overflow = 0;
+
+            while (e > 0 && !overflow) {
+                if ((e & 1) != 0) {
+                    if (base != 0 && (acc > INT64_MAX / (base < 0 ? -base : base)
+                                      || acc < INT64_MIN / (base < 0 ? -base : base))) {
+                        overflow = 1;
+                    } else {
+                        acc *= base;
+                    }
+                }
+                e >>= 1;
+                if (e > 0 && base != 0
+                    && (base > INT64_MAX / (base < 0 ? -base : base)
+                        || base < INT64_MIN / (base < 0 ? -base : base))) {
+                    overflow = 1;
+                } else if (e > 0) {
+                    base *= base;
+                }
+            }
+            if (!overflow) {
+                *out = value_int(acc);
+                return FLOW_NORMAL;
+            }
+        }
         *out = value_real(QS_POW(x, y));
         return FLOW_NORMAL;
     case T_EQ: *out = value_bool(x == y); return FLOW_NORMAL;
@@ -765,42 +819,86 @@ static const struct {
     uint8_t n_regs;
 } GATES[] = {
     {"H", G_H, 0u, 1u},         {"Not", G_NOT, 0u, 1u},
-    {"X", G_NOT, 0u, 1u},       {"Y", G_Y, 0u, 1u},
-    {"Z", G_Z, 0u, 1u},         {"S", G_S, 0u, 1u},
-    {"Sdg", G_SDG, 0u, 1u},     {"T", G_T, 0u, 1u},
-    {"Tdg", G_TDG, 0u, 1u},     {"Rx", G_RX, 1u, 1u},
-    {"Ry", G_RY, 1u, 1u},       {"Rz", G_RZ, 1u, 1u},
-    {"Phase", G_PHASE, 1u, 1u}, {"CNot", G_CNOT, 0u, 2u},
-    {"CPhase", G_CPHASE, 1u, 2u}, {"Swap", G_SWAP, 0u, 2u},
-    {"Toffoli", G_TOFFOLI, 0u, 3u}
+    {"NOT", G_NOT, 0u, 1u},     {"X", G_NOT, 0u, 1u},
+    {"Y", G_Y, 0u, 1u},         {"Z", G_Z, 0u, 1u},
+    {"S", G_S, 0u, 1u},         {"Sdg", G_SDG, 0u, 1u},
+    {"T", G_T, 0u, 1u},         {"Tdg", G_TDG, 0u, 1u},
+    {"Rx", G_RX, 1u, 1u},       {"RotX", G_RX, 1u, 1u},
+    {"Ry", G_RY, 1u, 1u},       {"RotY", G_RY, 1u, 1u},
+    {"Rz", G_RZ, 1u, 1u},       {"RotZ", G_RZ, 1u, 1u},
+    {"Swap", G_SWAP, 0u, 2u},   {"Toffoli", G_TOFFOLI, 0u, 3u},
+
+    /*
+     * The two whose signatures come from Oemer's default.qcl rather than from
+     * anywhere else, and which this interpreter had wrong until his library was
+     * run through it:
+     *
+     *   CNot(target, control) controls on *every* qubit of the control
+     *     register at once - `CNot(f,x)` in grover.qcl means "flip f if x is
+     *     all ones" - and not elementwise as the OpenQASM broadcast does.
+     *   V(phi, q) puts a phase on the all-ones state of q, which is the only
+     *     phase gate QCL needs as a builtin: default.qcl defines Phase and
+     *     CPhase on top of it, using `cond` to read the enable register.
+     */
+    {"CNot", G_CNOT, 0u, 2u},   {"CNOT", G_CNOT, 0u, 2u},
+    {"V", G_V, 1u, 1u},         {"CPhase", G_CPHASE, 1u, 1u},
+    {"Phase", G_PHASE, 1u, 0u}
 };
 
 #define N_GATES (sizeof GATES / sizeof GATES[0])
 
+/*
+ * Classical builtins. Each carries an identifier rather than being found by its
+ * position in the table: a switch over indices is a bug waiting for the next
+ * function to be inserted in the middle, which is exactly what happened.
+ */
+typedef enum {
+    FN_SIN, FN_COS, FN_TAN, FN_EXP, FN_LOG, FN_SQRT, FN_ABS,
+    FN_FLOOR, FN_CEIL, FN_MAX, FN_MIN, FN_POW,
+    FN_INT, FN_REAL, FN_BOOLEAN, FN_BIT, FN_RANDOM, FN_GCD
+} builtin_fn;
+
 static const struct {
     const char *name;
     uint8_t arity;
+    uint8_t id;
 } FUNCTIONS[] = {
-    {"sin", 1u}, {"cos", 1u}, {"tan", 1u}, {"exp", 1u}, {"log", 1u},
-    {"sqrt", 1u}, {"abs", 1u}, {"floor", 1u}, {"ceil", 1u}, {"max", 2u},
-    {"min", 2u}, {"pow", 2u},
+    {"sin", 1u, FN_SIN},   {"cos", 1u, FN_COS},   {"tan", 1u, FN_TAN},
+    {"exp", 1u, FN_EXP},
+    /* QCL's log takes a base: log(n, 2) is how every file in the reference
+     * library sizes a register. One argument is the natural logarithm. */
+    {"log", 2u, FN_LOG},
+    {"sqrt", 1u, FN_SQRT}, {"abs", 1u, FN_ABS},   {"floor", 1u, FN_FLOOR},
+    {"ceil", 1u, FN_CEIL}, {"max", 2u, FN_MAX},   {"min", 2u, FN_MIN},
+    {"pow", 2u, FN_POW},
     /* Conversions, which QCL writes as the type applied to a value. */
-    {"int", 1u}, {"real", 1u}, {"boolean", 1u}, {"bit", 2u},
-    {"random", 0u}
+    {"int", 1u, FN_INT},   {"real", 1u, FN_REAL}, {"boolean", 1u, FN_BOOLEAN},
+    {"bit", 2u, FN_BIT},   {"random", 0u, FN_RANDOM},
+    /* gcd turns a period into a factor, which is the classical half of Shor
+     * and the reason the quantum half is worth running. */
+    {"gcd", 2u, FN_GCD}
 };
 
 #define N_FUNCTIONS (sizeof FUNCTIONS / sizeof FUNCTIONS[0])
+
+static int64_t as_int(const qcl_value *v)
+{
+    return v->kind == V_INT ? v->i : (int64_t)v->r;
+}
 
 static flow call_builtin_function(interp *in, const qcl_node *n, unsigned which,
                                   const qcl_value *args, unsigned n_args,
                                   qcl_value *out)
 {
-    if (n_args != FUNCTIONS[which].arity) {
+    const builtin_fn id = (builtin_fn)FUNCTIONS[which].id;
+
+    /* log is the one that takes either one argument or two. */
+    if (n_args != FUNCTIONS[which].arity && !(id == FN_LOG && n_args == 1u)) {
         return fail_at(in, n, "%s takes %u argument(s), %u given",
                        FUNCTIONS[which].name, FUNCTIONS[which].arity, n_args);
     }
 
-    if (strcmp(FUNCTIONS[which].name, "random") == 0) {
+    if (id == FN_RANDOM) {
         if (!in->rng_ready) {
             qsim_rng_seed(&in->rng, UINT64_C(0x9e3779b97f4a7c15),
                           QSIM_RNG_DEFAULT_STREAM);
@@ -809,8 +907,9 @@ static flow call_builtin_function(interp *in, const qcl_node *n, unsigned which,
         *out = value_real(qsim_rng_next_unit(&in->rng));
         return FLOW_NORMAL;
     }
+
     /* boolean() takes anything truthy; everything else needs numbers. */
-    if (strcmp(FUNCTIONS[which].name, "boolean") != 0) {
+    if (id != FN_BOOLEAN) {
         for (unsigned i = 0; i < n_args; ++i) {
             if (!is_number(&args[i])) {
                 return fail_at(in, n, "%s needs numbers", FUNCTIONS[which].name);
@@ -818,69 +917,91 @@ static flow call_builtin_function(interp *in, const qcl_node *n, unsigned which,
         }
     }
 
-    const qs_real x = as_real(&args[0]);
+    const qs_real x = n_args > 0u ? as_real(&args[0]) : QS_C(0.0);
     const qs_real y = n_args > 1u ? as_real(&args[1]) : QS_C(0.0);
 
-    switch (which) {
-    case 0: *out = value_real(QS_SIN(x)); return FLOW_NORMAL;
-    case 1: *out = value_real(QS_COS(x)); return FLOW_NORMAL;
-    case 2: *out = value_real(QS_TAN(x)); return FLOW_NORMAL;
-    case 3: *out = value_real(QS_EXP(x)); return FLOW_NORMAL;
-    case 4:
+    switch (id) {
+    case FN_SIN: *out = value_real(QS_SIN(x)); return FLOW_NORMAL;
+    case FN_COS: *out = value_real(QS_COS(x)); return FLOW_NORMAL;
+    case FN_TAN: *out = value_real(QS_TAN(x)); return FLOW_NORMAL;
+    case FN_EXP: *out = value_real(QS_EXP(x)); return FLOW_NORMAL;
+    case FN_LOG:
         if (x <= QS_C(0.0)) {
             return fail_at(in, n, "log of a non-positive value");
         }
-        *out = value_real(QS_LOG(x));
+        if (n_args == 1u) {
+            *out = value_real(QS_LOG(x));
+            return FLOW_NORMAL;
+        }
+        if (y <= QS_C(0.0) || y == QS_C(1.0)) {
+            return fail_at(in, n, "log to that base is not defined");
+        }
+        *out = value_real(QS_LOG(x) / QS_LOG(y));
         return FLOW_NORMAL;
-    case 5:
+    case FN_SQRT:
         if (x < QS_C(0.0)) {
             return fail_at(in, n, "sqrt of a negative value");
         }
         *out = value_real(QS_SQRT(x));
         return FLOW_NORMAL;
-    case 6:
-        *out = args[0].kind == V_INT ? value_int(args[0].i < 0 ? -args[0].i
-                                                              : args[0].i)
-                                     : value_real(QS_FABS(x));
+    case FN_ABS:
+        *out = args[0].kind == V_INT
+                   ? value_int(args[0].i < 0 ? -args[0].i : args[0].i)
+                   : value_real(QS_FABS(x));
         return FLOW_NORMAL;
-    case 7: *out = value_int((int64_t)x - (x < QS_C(0.0) && (qs_real)(int64_t)x != x ? 1 : 0));
+    case FN_FLOOR:
+        *out = value_int((int64_t)x
+                         - (x < QS_C(0.0) && (qs_real)(int64_t)x != x ? 1 : 0));
         return FLOW_NORMAL;
-    case 8: *out = value_int((int64_t)x + (x > QS_C(0.0) && (qs_real)(int64_t)x != x ? 1 : 0));
+    case FN_CEIL:
+        *out = value_int((int64_t)x
+                         + (x > QS_C(0.0) && (qs_real)(int64_t)x != x ? 1 : 0));
         return FLOW_NORMAL;
-    case 9:
+    case FN_MAX:
         *out = args[0].kind == V_INT && args[1].kind == V_INT
                    ? value_int(args[0].i > args[1].i ? args[0].i : args[1].i)
                    : value_real(x > y ? x : y);
         return FLOW_NORMAL;
-    case 10:
+    case FN_MIN:
         *out = args[0].kind == V_INT && args[1].kind == V_INT
                    ? value_int(args[0].i < args[1].i ? args[0].i : args[1].i)
                    : value_real(x < y ? x : y);
         return FLOW_NORMAL;
-    case 11: *out = value_real(QS_POW(x, y)); return FLOW_NORMAL;
-    case 12: /* int(v) */
-        *out = value_int(args[0].kind == V_INT ? args[0].i : (int64_t)x);
-        return FLOW_NORMAL;
-    case 13: *out = value_real(x); return FLOW_NORMAL;
-    case 14: *out = value_bool(truthy(&args[0])); return FLOW_NORMAL;
-    default: {
-        /* bit(n, i): bit i of n, which Oemer's oracles use to walk a number. */
-        const int64_t index = args[1].kind == V_INT ? args[1].i : (int64_t)y;
+    case FN_POW: *out = value_real(QS_POW(x, y)); return FLOW_NORMAL;
+    case FN_INT: *out = value_int(as_int(&args[0])); return FLOW_NORMAL;
+    case FN_REAL: *out = value_real(x); return FLOW_NORMAL;
+    case FN_BOOLEAN: *out = value_bool(truthy(&args[0])); return FLOW_NORMAL;
+    case FN_BIT: {
+        const int64_t index = as_int(&args[1]);
         if (index < 0 || index > 62) {
             return fail_at(in, n, "bit index %lld is out of range",
                            (long long)index);
         }
-        *out = value_bool(((args[0].i >> index) & 1) != 0);
+        *out = value_bool(((as_int(&args[0]) >> index) & 1) != 0);
         return FLOW_NORMAL;
     }
+    case FN_GCD: {
+        int64_t a = as_int(&args[0]), b = as_int(&args[1]);
+        if (a < 0) {
+            a = -a;
+        }
+        if (b < 0) {
+            b = -b;
+        }
+        while (b != 0) {
+            const int64_t r = a % b;
+            a = b;
+            b = r;
+        }
+        *out = value_int(a);
+        return FLOW_NORMAL;
     }
+    case FN_RANDOM:
+        break; /* handled above */
+    }
+    return fail_at(in, n, "unknown builtin");
 }
 
-/*
- * A gate call. Single-qubit gates apply to every qubit of their register; the
- * two- and three-qubit ones broadcast the way the OpenQASM parser does, pairing
- * equal-sized registers elementwise and repeating a single qubit.
- */
 static flow call_gate(interp *in, const qcl_node *n, unsigned which,
                       const qcl_value *args, unsigned n_args)
 {
@@ -908,6 +1029,90 @@ static flow call_gate(interp *in, const qcl_node *n, unsigned which,
         }
     }
 
+    qs_real m[8];
+    gate_matrix((builtin_gate)GATES[which].gate, theta, m);
+
+    /*
+     * A phase on the all-ones state of a register: the last qubit is the
+     * target and every other one is a control, which is the same operator
+     * whichever qubit is picked. An empty register is a global phase and so
+     * unobservable; a Phase with no register at all is one too, unless a
+     * quantum condition is in force, in which case the ambient mask makes it
+     * a phase on the condition.
+     */
+    if (GATES[which].gate == G_V || GATES[which].gate == G_CPHASE
+        || GATES[which].gate == G_PHASE) {
+        uint64_t mask = 0u;
+        unsigned target = 0u;
+        int have_target = 0;
+
+        if (n_regs == 1u) {
+            for (unsigned i = 0; i < regs[0].q.n; ++i) {
+                if (!have_target) {
+                    target = regs[0].q.qubits[i];
+                    have_target = 1;
+                } else {
+                    mask |= UINT64_C(1) << regs[0].q.qubits[i];
+                }
+            }
+        }
+        if (!have_target) {
+            /* Nothing to act on: a global phase, which no measurement sees. */
+            const uint64_t ambient = in->controls;
+            if (ambient == 0u) {
+                return FLOW_NORMAL;
+            }
+            for (unsigned q = 0; q < in->n_qubits; ++q) {
+                if ((ambient & (UINT64_C(1) << q)) != 0u) {
+                    if (!have_target) {
+                        target = q;
+                        have_target = 1;
+                    } else {
+                        mask |= UINT64_C(1) << q;
+                    }
+                }
+            }
+            if (!have_target) {
+                return FLOW_NORMAL;
+            }
+            /* The ambient controls are the operand here, so they must not also
+             * be added by emit(). */
+            return emit_raw(in, m, target, mask)
+                       ? FLOW_NORMAL
+                       : fail_at(in, n, "out of memory recording an operation");
+        }
+        return emit(in, m, target, mask)
+                   ? FLOW_NORMAL
+                   : fail_at(in, n, "out of memory recording an operation");
+    }
+
+    /*
+     * CNot's second operand is a control register whose qubits all control at
+     * once, and the first is a target register every qubit of which is flipped.
+     */
+    if (GATES[which].gate == G_CNOT) {
+        uint64_t mask = 0u;
+        for (unsigned i = 0; i < regs[1].q.n; ++i) {
+            mask |= UINT64_C(1) << regs[1].q.qubits[i];
+        }
+        for (unsigned i = 0; i < regs[0].q.n; ++i) {
+            const unsigned target = regs[0].q.qubits[i];
+            if ((mask & (UINT64_C(1) << target)) != 0u) {
+                return fail_at(in, n, "qubit %u is both a target and a control",
+                               target);
+            }
+            if ((in->constant & (UINT64_C(1) << target)) != 0u) {
+                return fail_at(in, n, "CNot would change qubit %u, which was "
+                                      "passed as quconst",
+                               target);
+            }
+            if (!emit(in, m, target, mask)) {
+                return fail_at(in, n, "out of memory recording an operation");
+            }
+        }
+        return FLOW_NORMAL;
+    }
+
     unsigned width = 1u;
     for (unsigned i = 0; i < n_regs; ++i) {
         if (regs[i].q.n > 1u) {
@@ -919,9 +1124,6 @@ static flow call_gate(interp *in, const qcl_node *n, unsigned which,
             width = regs[i].q.n;
         }
     }
-
-    qs_real m[8];
-    gate_matrix((builtin_gate)GATES[which].gate, theta, m);
 
     for (unsigned k = 0; k < width; ++k) {
         unsigned q[3];
@@ -949,11 +1151,6 @@ static flow call_gate(interp *in, const qcl_node *n, unsigned which,
 
         int ok = 1;
         switch ((builtin_gate)GATES[which].gate) {
-        case G_CNOT:
-        case G_CPHASE:
-            /* QCL names the target first and the control second. */
-            ok = emit(in, m, q[0], UINT64_C(1) << q[1]);
-            break;
         case G_TOFFOLI:
             ok = emit(in, m, q[0], (UINT64_C(1) << q[1]) | (UINT64_C(1) << q[2]));
             break;
@@ -1018,6 +1215,21 @@ static flow call_routine(interp *in, const qcl_node *site, const qcl_node *routi
     const int saved_kind = in->routine_kind;
     in->scope++;
     in->routine_kind = routine->subkind;
+
+    /*
+     * A routine answers for its own promises and not its caller's: the mask is
+     * replaced by whatever *this* call declared quconst, rather than added to
+     * what was already there. Accumulating it looks stricter and is wrong -
+     * Oemer's modarith.qcl passes a register a caller holds as quconst into a
+     * routine that declares it plain and legitimately flips it, and an
+     * inherited mask refuses that.
+     *
+     * What is missing is the other half of the check, which QCL does at the
+     * call site: passing a quconst argument to a non-const parameter should be
+     * refused there. That needs argument types the interpreter does not carry
+     * yet, so for now each routine is checked against what it itself declared.
+     */
+    in->constant = 0u;
 
     unsigned i = 0u;
     for (const qcl_node *param = routine->list; param != NULL; param = param->next) {
@@ -1338,6 +1550,21 @@ static flow exec_declaration(interp *in, const qcl_node *n)
                                n->text);
             }
             value.q.owned = 0; /* an alias */
+
+            /*
+             * Aliasing a quconst register as a plain qureg drops the promise,
+             * deliberately: modarith.qcl writes `qureg s=sel;` with the comment
+             * "redeclare sel as qureg" and then flips s. In QCL the promise
+             * belongs to the binding rather than to the qubits, and it is
+             * checked where an argument is passed - which this interpreter does
+             * not do yet, so what it enforces is the weaker and still useful
+             * "nothing is written through a quconst name".
+             */
+            if (type == TY_QUREG) {
+                for (unsigned i = 0; i < value.q.n; ++i) {
+                    in->constant &= ~(UINT64_C(1) << value.q.qubits[i]);
+                }
+            }
         }
     } else if (n->b != NULL) {
         if (eval_expr(in, n->b, &value) == FLOW_ERROR) {

@@ -133,6 +133,10 @@ struct qcl_node {
     uint32_t line;
     uint32_t column;
 
+    /* Which file this came from. A line number alone stopped being enough the
+     * moment `include` started merging six files into one program. */
+    const char *file;
+
     /* literals and names */
     int64_t ival;
     qs_real rval;

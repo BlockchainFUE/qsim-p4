@@ -55,7 +55,45 @@ ran=$("$CHECK" --run --quiet $files 2>/dev/null | grep -c "runs")
 echo
 echo "  $parsed of $total parse, $ran of them also run"
 
-# The measure is a report rather than a pass or fail: what is missing is
+# -- and does his code compute the right answer? ----------------------------
+#
+# Parsing is a weak claim. These run two of his algorithms end to end and check
+# what they print, which is the only statement worth making: shor.qcl factors 15
+# and grover.qcl finds the number it was asked for. The sizes are the ones that
+# fit - his own test.qcl asks for shor(255), which needs about thirty qubits.
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/qsim-qcl.XXXXXX")
+trap 'rm -f "$LIB"/_coverage_*.qcl; rm -rf "$WORK"' EXIT
+
+echo
+printf 'include "shor";\nshor(15);\n' > "$LIB/_coverage_shor.qcl"
+printf 'include "grover";\ngrover(5);\n' > "$LIB/_coverage_grover.qcl"
+
+shor_out=$("$CHECK" --show --qubits 22 "$LIB/_coverage_shor.qcl" 2>&1)
+grover_out=$("$CHECK" --show --qubits 20 "$LIB/_coverage_grover.qcl" 2>&1)
+rm -f "$LIB"/_coverage_*.qcl
+
+if printf '%s' "$shor_out" | grep -q "15 = 3 \* 5"; then
+    echo "  shor.qcl factors 15 into 3 and 5"
+else
+    echo "  shor.qcl did not factor 15:" >&2
+    printf '%s\n' "$shor_out" | sed 's/^/    /' >&2
+    failed=1
+fi
+
+if printf '%s' "$grover_out" | grep -q "measured 5"; then
+    echo "  grover.qcl finds 5"
+else
+    echo "  grover.qcl did not find 5:" >&2
+    printf '%s\n' "$grover_out" | sed 's/^/    /' >&2
+    failed=1
+fi
+
+if [ "${failed:-0}" -ne 0 ]; then
+    exit 1
+fi
+
+# The parse count is a report rather than a pass or fail: what is missing is
 # documented in CLAUDE.md, and a file that stops parsing after a change to the
 # grammar is what this is for.
 exit 0

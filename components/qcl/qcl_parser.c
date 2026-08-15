@@ -44,6 +44,9 @@ struct qcl_program {
     unsigned peak_qubits;
 };
 
+#define QCL_MAX_INCLUDES 32
+#define QCL_MAX_INCLUDE_DEPTH 8
+
 typedef struct {
     const char *src;
     const qcl_token *tok;
@@ -52,6 +55,23 @@ typedef struct {
     qcl_program *prog;
     qcl_error *err;
     int failed;
+
+    /*
+     * Where the tree is being appended. These live here rather than in
+     * parse_program because an include parses another file with the same
+     * parser, and two nested loops each holding their own tail would have the
+     * inner one overwrite the outer one's list.
+     */
+    qcl_node **body_tail;
+    qcl_node **routine_tail;
+
+    /* Include resolution: the directory of the file being parsed, and the ones
+     * already pulled in, so a diamond does not declare anything twice. */
+    const char *dir;
+    const char *file; /* its name, for error messages */
+    const char *included[QCL_MAX_INCLUDES];
+    unsigned n_included;
+    unsigned include_depth;
 } parser;
 
 /* -- helpers --------------------------------------------------------------- */
@@ -94,8 +114,13 @@ static void *fail(parser *p, const qcl_token *t, const char *fmt, ...)
     va_end(ap);
 
     if (!p->failed) { /* the first error is the informative one */
-        qcl_set_error(p->err, t != NULL ? t->line : 0u,
-                      t != NULL ? t->column : 0u, "%s", buf);
+        if (p->file != NULL) {
+            qcl_set_error(p->err, t != NULL ? t->line : 0u,
+                          t != NULL ? t->column : 0u, "%s: %s", p->file, buf);
+        } else {
+            qcl_set_error(p->err, t != NULL ? t->line : 0u,
+                          t != NULL ? t->column : 0u, "%s", buf);
+        }
         p->failed = 1;
     }
     return NULL;
@@ -120,6 +145,7 @@ static qcl_node *node(parser *p, int kind, const qcl_token *at_tok)
     n->kind = (uint8_t)kind;
     n->line = at_tok != NULL ? at_tok->line : 0u;
     n->column = at_tok != NULL ? at_tok->column : 0u;
+    n->file = p->file;
     return n;
 }
 
@@ -625,7 +651,32 @@ static qcl_node *parse_statement(parser *p)
     qcl_type type;
 
     if (at(p, T_LBRACE)) {
-        return parse_block(p);
+        qcl_node *block = parse_block(p);
+        if (block == NULL) {
+            return NULL;
+        }
+
+        /*
+         * QCL's do-until is written with the block first: `{ ... } until c;`.
+         * Reading it as a block followed by a loop with an empty body is a
+         * parse that succeeds and then spins forever, which is how this was
+         * found - the interpreter's runaway-loop guard fired on Oemer's own
+         * Shor, whose retry loop is exactly this shape.
+         */
+        const qcl_token *u = cur(p);
+        if (accept(p, T_KW_UNTIL)) {
+            qcl_node *loop = node(p, N_UNTIL, u);
+            if (loop == NULL) {
+                return NULL;
+            }
+            loop->a = parse_expr(p);
+            if (loop->a == NULL) {
+                return NULL;
+            }
+            loop->list = block;
+            return expect(p, T_SEMI, "after an 'until' condition") ? loop : NULL;
+        }
+        return block;
     }
     if (accept(p, T_SEMI)) {
         qcl_node *n = node(p, N_BLOCK, t); /* an empty statement */
@@ -952,10 +1003,135 @@ static qcl_node *parse_routine(parser *p, qcl_routine_kind kind,
 
 /* -- the driver ------------------------------------------------------------ */
 
+static int parse_program(parser *p);
+
+/*
+ * Parses another file into the same program. The parser's position, source and
+ * token array are swapped out and back, and the included file's text lives only
+ * as long as its parse: everything that survives - names, strings - was copied
+ * into the arena on the way through.
+ */
+static int parse_included(parser *p, const char *path, const qcl_token *site)
+{
+    if (p->include_depth >= QCL_MAX_INCLUDE_DEPTH) {
+        (void)fail(p, site, "includes nested more than %d deep",
+                   QCL_MAX_INCLUDE_DEPTH);
+        return 0;
+    }
+    for (unsigned i = 0; i < p->n_included; ++i) {
+        if (strcmp(p->included[i], path) == 0) {
+            return 1; /* already in, and once is what was meant */
+        }
+    }
+    if (p->n_included >= QCL_MAX_INCLUDES) {
+        (void)fail(p, site, "more than %d included files", QCL_MAX_INCLUDES);
+        return 0;
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return 0; /* the caller tries the other spelling before giving up */
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        (void)fclose(f);
+        return 0;
+    }
+    const long size = ftell(f);
+    rewind(f);
+    if (size < 0) {
+        (void)fclose(f);
+        return 0;
+    }
+
+    char *text = qsim_plat_alloc((size_t)size + 1u, QSIM_MEM_AUTO);
+    if (text == NULL) {
+        (void)fclose(f);
+        (void)fail(p, site, "out of memory reading %s", path);
+        return 0;
+    }
+    const size_t len = fread(text, 1u, (size_t)size, f);
+    (void)fclose(f);
+    text[len] = '\0';
+
+    const size_t n_tok = qcl_lex(text, len, NULL, 0u, p->err);
+    qcl_token *tok = n_tok > 0u
+                         ? qsim_plat_alloc(n_tok * sizeof *tok, QSIM_MEM_AUTO)
+                         : NULL;
+    if (tok == NULL) {
+        qsim_plat_free(text);
+        p->failed = 1;
+        return 0;
+    }
+    (void)qcl_lex(text, len, tok, n_tok, p->err);
+
+    p->included[p->n_included++] = qcl_arena_strndup(&p->prog->arena, path,
+                                                     strlen(path));
+
+    /* The directory of the included file, so that its own includes resolve
+     * against it rather than against whoever pulled it in. */
+    const char *slash = strrchr(path, '/');
+    const char *saved_dir = p->dir;
+    const char *saved_file = p->file;
+    if (slash != NULL) {
+        p->dir = qcl_arena_strndup(&p->prog->arena, path,
+                                   (size_t)(slash - path));
+    }
+    p->file = qcl_arena_strndup(&p->prog->arena, slash != NULL ? slash + 1 : path,
+                                strlen(slash != NULL ? slash + 1 : path));
+
+    const char *saved_src = p->src;
+    const qcl_token *saved_tok = p->tok;
+    const size_t saved_n = p->n_tok;
+    const size_t saved_pos = p->pos;
+
+    p->src = text;
+    p->tok = tok;
+    p->n_tok = n_tok;
+    p->pos = 0u;
+    p->include_depth++;
+
+    const int ok = parse_program(p);
+
+    p->include_depth--;
+    p->src = saved_src;
+    p->tok = saved_tok;
+    p->n_tok = saved_n;
+    p->pos = saved_pos;
+    p->dir = saved_dir;
+    p->file = saved_file;
+
+    qsim_plat_free(tok);
+    qsim_plat_free(text);
+    return ok;
+}
+
+/* `include "shor";` and `include "dft.qcl";` are both written in the reference
+ * library, so both spellings are tried. */
+static int resolve_include(parser *p, const char *name, const qcl_token *site)
+{
+    char path[512];
+
+    for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+        const char *dir = (attempt & 1u) == 0u && p->dir != NULL ? p->dir : ".";
+        const char *suffix = attempt < 2u ? "" : ".qcl";
+
+        (void)snprintf(path, sizeof path, "%s/%s%s", dir, name, suffix);
+        if (parse_included(p, path, site)) {
+            return 1;
+        }
+        if (p->failed) {
+            return 0;
+        }
+    }
+
+    (void)fail(p, site, "cannot find '%s' to include", name);
+    return 0;
+}
+
 static int parse_program(parser *p)
 {
-    qcl_node **body_tail = &p->prog->body;
-    qcl_node **routine_tail = &p->prog->routines;
+    qcl_node **body_tail = p->body_tail;
+    qcl_node **routine_tail = p->routine_tail;
 
     while (!at(p, T_EOF)) {
         const qcl_token *t = cur(p);
@@ -978,14 +1154,34 @@ static int parse_program(parser *p)
             continue;
         }
         if (accept(p, T_KW_INCLUDE)) {
+            const qcl_token *site = cur(p);
             if (!at(p, T_STRING)) {
-                (void)fail(p, cur(p), "expected a file name in quotes");
+                (void)fail(p, site, "expected a file name in quotes");
                 return 0;
             }
             (void)bump(p);
             if (!expect(p, T_SEMI, "after an include")) {
                 return 0;
             }
+
+            char name[256];
+            const size_t name_len = site->len >= 2u ? (size_t)site->len - 2u : 0u;
+            if (name_len + 1u > sizeof name) {
+                (void)fail(p, site, "file name is too long");
+                return 0;
+            }
+            memcpy(name, p->src + site->start + 1u, name_len);
+            name[name_len] = '\0';
+
+            /* The tails are shared through the parser, so the included file
+             * appends where this one left off. */
+            p->body_tail = body_tail;
+            p->routine_tail = routine_tail;
+            if (!resolve_include(p, name, site)) {
+                return 0;
+            }
+            body_tail = p->body_tail;
+            routine_tail = p->routine_tail;
             continue;
         }
 
@@ -1052,6 +1248,7 @@ static int parse_program(parser *p)
             }
             *body_tail = n;
             body_tail = &n->next;
+            p->body_tail = body_tail;
             continue;
         }
 
@@ -1060,11 +1257,15 @@ static int parse_program(parser *p)
         }
         *routine_tail = n;
         routine_tail = &n->next;
+        p->routine_tail = routine_tail;
     }
+    p->body_tail = body_tail;
+    p->routine_tail = routine_tail;
     return 1;
 }
 
-qcl_program *qcl_parse(const char *text, size_t len, qcl_error *err)
+static qcl_program *parse_text(const char *text, size_t len, const char *dir,
+                               const char *file, qcl_error *err)
 {
     assert(text != NULL || len == 0u);
 
@@ -1097,6 +1298,11 @@ qcl_program *qcl_parse(const char *text, size_t len, qcl_error *err)
     p.n_tok = n_tok;
     p.prog = prog;
     p.err = err;
+    p.body_tail = &prog->body;
+    p.routine_tail = &prog->routines;
+    p.dir = dir;
+    p.file = file != NULL ? qcl_arena_strndup(&prog->arena, file, strlen(file))
+                          : NULL;
 
     const int ok = parse_program(&p);
     qsim_plat_free(tok);
@@ -1106,6 +1312,60 @@ qcl_program *qcl_parse(const char *text, size_t len, qcl_error *err)
         qsim_plat_free(prog);
         return NULL;
     }
+    return prog;
+}
+
+qcl_program *qcl_parse(const char *text, size_t len, qcl_error *err)
+{
+    return parse_text(text, len, NULL, NULL, err);
+}
+
+qcl_program *qcl_parse_file(const char *path, qcl_error *err)
+{
+    assert(path != NULL);
+
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        qcl_set_error(err, 0u, 0u, "cannot open %s", path);
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        (void)fclose(f);
+        qcl_set_error(err, 0u, 0u, "cannot read %s", path);
+        return NULL;
+    }
+    const long size = ftell(f);
+    rewind(f);
+    if (size < 0) {
+        (void)fclose(f);
+        qcl_set_error(err, 0u, 0u, "cannot size %s", path);
+        return NULL;
+    }
+
+    char *text = qsim_plat_alloc((size_t)size + 1u, QSIM_MEM_AUTO);
+    if (text == NULL) {
+        (void)fclose(f);
+        qcl_set_error(err, 0u, 0u, "out of memory");
+        return NULL;
+    }
+    const size_t len = fread(text, 1u, (size_t)size, f);
+    (void)fclose(f);
+    text[len] = '\0';
+
+    /* Includes resolve against this file's directory. */
+    char dir[512];
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL && (size_t)(slash - path) < sizeof dir) {
+        memcpy(dir, path, (size_t)(slash - path));
+        dir[slash - path] = '\0';
+    } else {
+        (void)snprintf(dir, sizeof dir, ".");
+    }
+
+    const char *base = strrchr(path, '/');
+    qcl_program *prog = parse_text(text, len, dir,
+                                   base != NULL ? base + 1 : path, err);
+    qsim_plat_free(text);
     return prog;
 }
 

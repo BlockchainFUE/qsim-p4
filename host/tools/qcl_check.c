@@ -29,6 +29,13 @@ static void discard(void *ctx, const char *line)
     (void)line;
 }
 
+/* --show prints what the program printed, which is the point of running one. */
+static void echo(void *ctx, const char *line)
+{
+    (void)ctx;
+    printf("    %s\n", line);
+}
+
 static char *read_file(const char *path, size_t *len)
 {
     FILE *f = fopen(path, "rb");
@@ -93,6 +100,8 @@ int main(int argc, char **argv)
 {
     int run = 0;
     int quiet = 0;
+    int show = 0;
+    unsigned qubits = 16u;
     int first = 1;
 
     for (int i = 1; i < argc; ++i) {
@@ -101,6 +110,13 @@ int main(int argc, char **argv)
             first = i + 1;
         } else if (strcmp(argv[i], "--quiet") == 0) {
             quiet = 1;
+            first = i + 1;
+        } else if (strcmp(argv[i], "--show") == 0) {
+            show = 1;
+            run = 1;
+            first = i + 1;
+        } else if (i + 1 < argc && strcmp(argv[i], "--qubits") == 0) {
+            qubits = (unsigned)strtoul(argv[++i], NULL, 10);
             first = i + 1;
         } else {
             break;
@@ -127,7 +143,10 @@ int main(int argc, char **argv)
 
         qcl_error err;
         memset(&err, 0, sizeof err);
-        qcl_program *p = qcl_parse(text, len, &err);
+        /* Through the file entry point, so that `include` resolves against the
+         * file's own directory - which is how the reference library is meant to
+         * be read. */
+        qcl_program *p = qcl_parse_file(argv[i], &err);
 
         if (p == NULL) {
             printf("  %-24s  parse   %d:%d: %s\n", name, err.line, err.column,
@@ -147,8 +166,21 @@ int main(int argc, char **argv)
             continue;
         }
 
-        qsim_state *s = qsim_alloc(12u, QSIM_MEM_AUTO);
-        const qcl_status status = qcl_run(p, s, discard, NULL, &err);
+        qsim_state *s = qsim_alloc(qubits, QSIM_MEM_AUTO);
+        if (s == NULL) {
+            printf("  %-24s  cannot allocate %u qubits\n", name, qubits);
+            failures++;
+            qcl_free(p);
+            free(text);
+            continue;
+        }
+        qsim_seed(s, 20260815u);
+
+        if (show) {
+            printf("  %s:\n", name);
+        }
+        const qcl_status status = qcl_run(p, s, show ? echo : discard, NULL,
+                                          &err);
 
         if (status != QCL_OK) {
             printf("  %-24s  run     %d:%d: %s\n", name, err.line, err.column,
