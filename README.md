@@ -95,6 +95,45 @@ qasm_run(prog, s, clbits, sizeof clbits);   /* clbits hold the measured values *
 Example circuits live in [circuits/](circuits): `bell.qasm`, `ghz3.qasm`, `qft3.qasm`,
 `teleport.qasm` for measurement and conditionals, and `shor15.qasm`.
 
+## Running Shor
+
+Three ways, in order of how much of somebody else's work they use.
+
+**Bernhard Oemer's QCL implementation, unmodified.** Needs his distribution unpacked; the
+include takes an absolute path so the program can live anywhere:
+
+```sh
+cmake -S host -B build -G Ninja && cmake --build build
+
+printf 'include "/path/to/qcl-0.6.7/lib/shor";\nshor(15);\n' > /tmp/shor.qcl
+./build/qcl_check --show --qubits 22 /tmp/shor.qcl
+```
+
+```
+chosen random x = 7
+measured 132 , approximation for 0.515625 is 1 / 2
+possible period is 2
+7 ^ 1 + 1 mod 15 = 8 , 7 ^ 1 - 1 mod 15 = 6
+15 = 3 * 5
+```
+
+`shor(21)` and `shor(33)` work too, at `--qubits 24` and up; his own `test.qcl` asks for
+`shor(255)`, which needs about thirty qubits and eight gigabytes. Every part of that run is
+his code except the simulator underneath it.
+
+**The OpenQASM circuit in this repository**, which is the quantum half only - phase estimation
+over `|y> -> |7y mod 15>` - with the continued fractions and gcd in C:
+
+```sh
+./build/test_shor          # 400 shots, the outcome histogram and the factors
+```
+
+**The benchmark**, which sweeps the counting register to see what it costs:
+
+```sh
+./build/qsim_bench --shor-max 14    # up to 18 qubits and 115k instructions
+```
+
 ## Speed
 
 `./build/qsim_bench` sweeps the kernel by register size, sweeps Shor by counting-register

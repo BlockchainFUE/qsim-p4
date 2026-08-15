@@ -1115,7 +1115,13 @@ static int resolve_include(parser *p, const char *name, const qcl_token *site)
         const char *dir = (attempt & 1u) == 0u && p->dir != NULL ? p->dir : ".";
         const char *suffix = attempt < 2u ? "" : ".qcl";
 
-        (void)snprintf(path, sizeof path, "%s/%s%s", dir, name, suffix);
+        /* An absolute name is taken as written, so a program kept anywhere can
+         * include a library kept somewhere else. */
+        if (name[0] == '/') {
+            (void)snprintf(path, sizeof path, "%s%s", name, suffix);
+        } else {
+            (void)snprintf(path, sizeof path, "%s/%s%s", dir, name, suffix);
+        }
         if (parse_included(p, path, site)) {
             return 1;
         }

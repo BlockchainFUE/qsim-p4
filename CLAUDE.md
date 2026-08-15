@@ -605,6 +605,11 @@ Divergences from Oemer's QCL, all of them deliberate:
 ```sh
 tools/qcl_coverage.sh              # ../QCL/qcl-0.6.7/lib by default
 build/qcl_check --run FILE...      # one file at a time, with the first error
+build/qcl_check --show --qubits 22 FILE   # run it and print what it prints
+
+# and to run his Shor from anywhere, since an absolute include is taken as written
+printf 'include "/path/to/lib/shor";\nshor(15);\n' > /tmp/shor.qcl
+build/qcl_check --show --qubits 22 /tmp/shor.qcl
 ```
 
 A language implementation that has only ever seen its own tests knows nothing about the
