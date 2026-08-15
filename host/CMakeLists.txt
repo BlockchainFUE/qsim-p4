@@ -289,6 +289,21 @@ target_link_libraries(qcl_check PRIVATE qcl)
 target_compile_options(qcl_check PRIVATE ${QSIM_TEST_WARNINGS})
 
 # ---------------------------------------------------------------------------
+# Demo
+# ---------------------------------------------------------------------------
+#
+# A live demonstration: encrypt something under a toy RSA key, destroy the key,
+# and get it back by factoring the modulus on the simulator. Built here and, in
+# the same form, small enough for a microcontroller - the whole thing is 8
+# qubits and two kilobytes of state.
+
+add_executable(break_rsa demo/break_rsa.c)
+target_link_libraries(break_rsa PRIVATE qasm_parser)
+target_compile_options(break_rsa PRIVATE ${QSIM_TEST_WARNINGS})
+target_compile_definitions(break_rsa
+                           PRIVATE QASM_CIRCUITS_DIR="${QSIM_ROOT}/circuits")
+
+# ---------------------------------------------------------------------------
 # Error study
 # ---------------------------------------------------------------------------
 #
