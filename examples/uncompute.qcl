@@ -1,0 +1,56 @@
+// uncompute.qcl - the three things that make this QCL and not a quantum BASIC.
+//
+// A reversible computation that needs a temporary has to give the temporary
+// back: a scratch qubit left entangled with the inputs is not a tidiness
+// problem, it destroys the interference the whole method depends on. The
+// classical way to write that is compute, copy, uncompute - and the third step
+// is the one people forget, because forgetting it produces a program that looks
+// right and quietly computes the wrong thing.
+
+// `quconst` says the routine reads a and b and never writes them, which the
+// interpreter enforces. `quscratch` says the temporary is the language's
+// problem: everything written into s is undone when s dies, so this routine
+// contains its computation and its copy and nothing else.
+qufunct and_into(quconst a, quconst b, qureg out) {
+  quscratch s[1];
+
+  Toffoli(s[0], a[0], b[0]);   // s = a and b
+  CNot(out[0], s[0]);          // copy it out
+                               // and the uncomputation happens here, unwritten
+}
+
+// An operator is unitary, so it can be run backwards with `!`. Nothing here is
+// declared twice to make that possible: the inverse is built from the
+// operations the routine actually emitted.
+operator spin(qureg r) {
+  H(r[0]);
+  Rz(0.7, r[0]);
+  T(r[0]);
+}
+
+qureg a[1];
+qureg b[1];
+qureg out[1];
+
+// a in superposition, b set: out should follow a, and nothing should be left
+// entangled with a scratch qubit that no longer exists.
+H(a);
+Not(b);
+and_into(a, b, out);
+
+print "a and b, with a in superposition:";
+dump;
+
+// An operator and its inverse, which must leave the register where it found it.
+qureg t[1];
+spin(t);
+!spin(t);
+print "after spin and its inverse, t is back at |0>:";
+dump;
+
+// A quantum condition controls rather than branches: the body is written as if
+// it ran unconditionally, and every gate in it picks up the control.
+qureg c[1];
+Not(c);
+if (c) { spin(t); }
+print "spin ran because c was 1";

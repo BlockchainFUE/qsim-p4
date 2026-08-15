@@ -460,6 +460,14 @@ static void test_rejections(void)
     REJECT("const int i = 1;\ni = 2;\n", 0u, "constant");
     REJECT("int i = 1;\nint i = 2;\n", 0u, "already declared");
     REJECT("qureg q[2];\nCNot(q[0], q[0]);\n", 2u, "twice at once");
+    REJECT("operator op(qureg q) { measure q; }\nqureg r[1];\nop(r);\n", 2u,
+           "cannot measure");
+    REJECT("qufunct f(quconst a) { X(a); }\nqureg q[1];\nf(q);\n", 2u,
+           "quconst");
+    REJECT("procedure p(qureg q) { measure q; }\nqureg r[1];\n!p(r);\n", 2u,
+           "cannot be inverted");
+    REJECT("qureg q[2];\nif (q[0]) { X(q[1]); } else { X(q[1]); }\n", 2u,
+           "no else");
     REJECT("print 1 / 0;\n", 0u, "division by zero");
     REJECT("print sqrt(0 - 1);\n", 0u, "sqrt of a negative");
     REJECT("int function f(int n) { return f(n); }\nprint f(1);\n", 0u,
@@ -467,8 +475,187 @@ static void test_rejections(void)
     REJECT("qureg q[2];\nH(q, q);\n", 2u, "takes 1 argument");
     REJECT("print 1 +;\n", 0u, "expected a value");
     REJECT("{ int i = 1;\n", 0u, "never closed");
-    REJECT("qureg q[2];\n!H(q);\n", 2u, "operation trace");
     REJECT("qureg q[2];\n", 0u, "without a register");
+}
+
+/* -- inverse, controls, scratch ------------------------------------------- */
+
+/*
+ * `!op` runs the operator backwards. The state must come back to where it
+ * started, which is a stronger statement than it looks: the inverse is built
+ * from the operations that were *actually emitted*, so this fails if any gate's
+ * matrix is recorded wrongly, if the order is not reversed, or if a control
+ * mask is dropped on the way.
+ *
+ * Not exact: applying M and then M-dagger is two roundings rather than none, so
+ * the state returns to within single precision and not to the bit.
+ */
+static void test_inverse_undoes(void)
+{
+    capture out;
+    qcl_error err;
+
+    qsim_state *s = run_state(
+        "operator prep(qureg r) {\n"
+        "  H(r[0]);\n"
+        "  CNot(r[1], r[0]);\n"
+        "  Rz(0.7, r[1]);\n"
+        "  T(r[0]);\n"
+        "  CPhase(0.3, r[2], r[1]);\n"
+        "}\n"
+        "qureg q[3];\n"
+        "prep(q);\n"
+        "!prep(q);\n",
+        3u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    QT_EXPECT_NEAR(qsim_probability(s, 0u), 1.0, 1e-6);
+    QT_EXPECT_NEAR(qsim_norm(s), 1.0, 1e-6);
+    qsim_free(s);
+}
+
+/* An inverse of an inverse is the thing itself, which exercises the nesting: the
+ * inner capture must not escape into the outer one. */
+static void test_inverse_of_inverse(void)
+{
+    capture out;
+    qcl_error err;
+
+    qsim_state *s = run_state(
+        "operator flip(qureg r) { X(r[0]); }\n"
+        "operator twice(qureg r) { !flip(r); }\n"
+        "qureg q[1];\n"
+        "!twice(q);\n",
+        1u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    QT_EXPECT_NEAR(qsim_probability(s, 1u), 1.0, 1e-6);
+    qsim_free(s);
+}
+
+/*
+ * A condition that is a quantum register controls rather than branches. The
+ * body is written as if it ran unconditionally, and every operation in it picks
+ * up the control - which is how one routine serves as its own controlled form.
+ */
+static void test_quantum_condition(void)
+{
+    capture out;
+    qcl_error err;
+
+    qsim_state *s = run_state(
+        "qureg q[2];\n"
+        "H(q[0]);\n"
+        "if (q[0]) { X(q[1]); }\n",
+        2u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    /* Which is a Bell state, the same as CNot(q[1], q[0]). */
+    QT_EXPECT_NEAR(qsim_probability(s, 0u), 0.5, 1e-6);
+    QT_EXPECT_NEAR(qsim_probability(s, 3u), 0.5, 1e-6);
+    QT_EXPECT_NEAR(qsim_probability(s, 1u), 0.0, 1e-6);
+    QT_EXPECT_NEAR(qsim_probability(s, 2u), 0.0, 1e-6);
+    qsim_free(s);
+}
+
+/* A whole routine under a quantum condition, which is the case the ambient mask
+ * exists for: the routine does not know, and neither do its gates. */
+static void test_controlled_routine(void)
+{
+    capture out;
+    qcl_error err;
+
+    qsim_state *s = run_state(
+        "operator pair(qureg r) { X(r[0]); X(r[1]); }\n"
+        "qureg c[1];\n"
+        "qureg t[2];\n"
+        "X(c);\n"
+        "if (c) { pair(t); }\n",
+        3u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    /* The control was set, so both targets flipped: |111>. */
+    QT_EXPECT_NEAR(qsim_probability(s, 7u), 1.0, 1e-6);
+    qsim_free(s);
+}
+
+/*
+ * The feature the phase is named for. The routine computes a AND b into a
+ * scratch qubit, copies it out, and says nothing about cleaning up; the
+ * interpreter undoes the computation when the scratch dies. If it did not, the
+ * scratch would stay entangled with the result and every amplitude below would
+ * be somewhere else.
+ */
+static const char *AND_ROUTINE =
+    "qufunct and_into(quconst a, quconst b, qureg out) {\n"
+    "  quscratch s[1];\n"
+    "  Toffoli(s[0], a[0], b[0]);\n"
+    "  CNot(out[0], s[0]);\n"
+    "}\n";
+
+static void test_scratch_is_uncomputed(void)
+{
+    capture out;
+    qcl_error err;
+    char src[1024];
+
+    /* a = 1, b = 1, so the result is 1: qubits 0, 1 and 2 set, scratch clear. */
+    (void)snprintf(src, sizeof src, "%s%s", AND_ROUTINE,
+                   "qureg x[2];\n"
+                   "qureg y[1];\n"
+                   "X(x[0]);\n"
+                   "X(x[1]);\n"
+                   "and_into(x[0], x[1], y);\n");
+
+    qsim_state *s = run_state(src, 4u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+    QT_EXPECT_NEAR(qsim_probability(s, 7u), 1.0, 1e-6);
+    qsim_free(s);
+
+    /* a = 1, b = 0, so the result is 0 and the scratch is still clear. */
+    (void)snprintf(src, sizeof src, "%s%s", AND_ROUTINE,
+                   "qureg x[2];\n"
+                   "qureg y[1];\n"
+                   "X(x[0]);\n"
+                   "and_into(x[0], x[1], y);\n");
+
+    s = run_state(src, 4u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+    QT_EXPECT_NEAR(qsim_probability(s, 1u), 1.0, 1e-6);
+    qsim_free(s);
+}
+
+/*
+ * The same routine on a superposition, which is where forgetting to uncompute
+ * would actually cost something: a scratch qubit left entangled with the inputs
+ * would decohere the result. Every basis state with the scratch set must have
+ * probability zero.
+ */
+static void test_scratch_leaves_no_entanglement(void)
+{
+    capture out;
+    qcl_error err;
+    char src[1024];
+
+    (void)snprintf(src, sizeof src, "%s%s", AND_ROUTINE,
+                   "qureg x[2];\n"
+                   "qureg y[1];\n"
+                   "H(x[0]);\n"
+                   "X(x[1]);\n"
+                   "and_into(x[0], x[1], y);\n");
+
+    qsim_state *s = run_state(src, 4u, &out, &err, __LINE__);
+    QT_ASSERT_TRUE(s != NULL);
+
+    /* x[0] in superposition and x[1] set, so out follows x[0]: |0 1 0 0> and
+     * |1 1 1 0>, which are indices 2 and 7. */
+    QT_EXPECT_NEAR(qsim_probability(s, 2u), 0.5, 1e-6);
+    QT_EXPECT_NEAR(qsim_probability(s, 7u), 0.5, 1e-6);
+
+    for (uint64_t i = 8u; i < 16u; ++i) {
+        QT_EXPECT_NEAR(qsim_probability(s, i), 0.0, 1e-6); /* scratch qubit set */
+    }
+    qsim_free(s);
 }
 
 /* -- the examples --------------------------------------------------------- */
@@ -545,6 +732,16 @@ static void test_example_ghz(void)
     EXPECT_LINE(out, out.n - 1u, "every qubit agreed: true");
 }
 
+/* The example that exercises scratch, inverse and quantum control together. */
+static void test_example_uncompute(void)
+{
+    capture out;
+    run_example("uncompute.qcl", 6u, &out, __LINE__);
+
+    QT_ASSERT_TRUE(out.n >= 3u);
+    EXPECT_LINE(out, out.n - 1u, "spin ran because c was 1");
+}
+
 static void test_example_deutsch(void)
 {
     capture out;
@@ -573,7 +770,14 @@ int main(void)
     QT_RUN(test_routine_with_register);
     QT_RUN(test_qubits_are_recycled);
     QT_RUN(test_rejections);
+    QT_RUN(test_inverse_undoes);
+    QT_RUN(test_inverse_of_inverse);
+    QT_RUN(test_quantum_condition);
+    QT_RUN(test_controlled_routine);
+    QT_RUN(test_scratch_is_uncomputed);
+    QT_RUN(test_scratch_leaves_no_entanglement);
     QT_RUN(test_example_ghz);
+    QT_RUN(test_example_uncompute);
     QT_RUN(test_example_deutsch);
     return qt_summary("test_qcl");
 }

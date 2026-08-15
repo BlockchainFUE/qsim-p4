@@ -47,6 +47,77 @@ struct qcl_program {
     unsigned peak_qubits;
 };
 
+/* -- the operation trace --------------------------------------------------- */
+
+/*
+ * Every quantum operation the interpreter performs, in the one shape the kernel
+ * takes: a 2x2 matrix, a target, and a control mask. Both hard features are
+ * transformations on a list of these - inverse walks it backwards conjugating
+ * each matrix, and a controlled invocation ORs into each mask - so neither
+ * needs to know what gate anything was.
+ */
+typedef struct {
+    qs_real m[8];
+    uint64_t mask;
+    uint32_t target;
+} qcl_op;
+
+typedef struct {
+    qcl_op *ops;
+    size_t n;
+    size_t cap;
+} qcl_trace;
+
+static int trace_push(qcl_trace *tr, const qs_real m[8], unsigned target,
+                      uint64_t mask)
+{
+    if (tr->n == tr->cap) {
+        const size_t cap = tr->cap == 0u ? 64u : tr->cap * 2u;
+        qcl_op *grown = qsim_plat_alloc(cap * sizeof *grown, QSIM_MEM_AUTO);
+        if (grown == NULL) {
+            return 0;
+        }
+        if (tr->ops != NULL) {
+            memcpy(grown, tr->ops, tr->n * sizeof *grown);
+            qsim_plat_free(tr->ops);
+        }
+        tr->ops = grown;
+        tr->cap = cap;
+    }
+
+    qcl_op *op = &tr->ops[tr->n++];
+    memcpy(op->m, m, 8u * sizeof *m);
+    op->target = target;
+    op->mask = mask;
+    return 1;
+}
+
+static void trace_release(qcl_trace *tr)
+{
+    qsim_plat_free(tr->ops);
+    tr->ops = NULL;
+    tr->n = 0u;
+    tr->cap = 0u;
+}
+
+/*
+ * The inverse of a unitary 2x2 is its conjugate transpose, which is why the
+ * trace stores matrices rather than gate names: there is no table to keep in
+ * step with the gate set, and a gate the language gains tomorrow is invertible
+ * the day it is added.
+ */
+static void dagger(const qs_real m[8], qs_real out[8])
+{
+    out[QSIM_M00_RE] = m[QSIM_M00_RE];
+    out[QSIM_M00_IM] = -m[QSIM_M00_IM];
+    out[QSIM_M01_RE] = m[QSIM_M10_RE];
+    out[QSIM_M01_IM] = -m[QSIM_M10_IM];
+    out[QSIM_M10_RE] = m[QSIM_M01_RE];
+    out[QSIM_M10_IM] = -m[QSIM_M01_IM];
+    out[QSIM_M11_RE] = m[QSIM_M11_RE];
+    out[QSIM_M11_IM] = -m[QSIM_M11_IM];
+}
+
 /* -- interpreter state ----------------------------------------------------- */
 
 typedef struct {
@@ -54,6 +125,11 @@ typedef struct {
     qcl_value value;
     unsigned scope;
     int is_const;
+
+    /* For a quscratch register: where the log stood when it was declared, so
+     * that dying it knows which operations are its own to undo. */
+    int is_scratch;
+    size_t log_mark;
 } symbol;
 
 typedef enum { FLOW_NORMAL, FLOW_RETURN, FLOW_ERROR } flow;
@@ -78,6 +154,33 @@ typedef struct {
     unsigned depth;
     qcl_value return_value;
     int failed;
+
+    /*
+     * The three features that make this QCL rather than a quantum-flavoured
+     * BASIC, and the state each needs.
+     *
+     * `capture` is set while an operation sequence is being collected instead
+     * of applied, which is what `!` does before replaying it backwards.
+     *
+     * `log` records operations *as they are applied*, so that a scratch
+     * register can undo its own computation when it dies. Recording is only on
+     * while some scratch is live, since otherwise a long program would keep
+     * every gate it ever ran.
+     *
+     * `controls` is OR'd into every operation emitted, which is how a routine
+     * invoked under a quantum condition becomes a controlled routine.
+     */
+    qcl_trace *capture;
+    qcl_trace log;
+    int logging;
+    uint64_t controls;
+
+    /* Qubits a quconst parameter named: usable as controls, never as targets. */
+    uint64_t constant;
+
+    /* The kind of routine being run, so that an operator can be stopped from
+     * measuring rather than silently becoming non-unitary. */
+    int routine_kind;
 } interp;
 
 static flow fail_at(interp *in, const qcl_node *n, const char *fmt, ...)
@@ -269,10 +372,74 @@ static void scope_enter(interp *in)
     in->scope++;
 }
 
+static int emit_raw(interp *in, const qs_real m[8], unsigned target,
+                    uint64_t mask);
+
+/*
+ * Undo what a scratch register had done to it, and only that.
+ *
+ * Everything emitted since the register was declared is in the log. The
+ * operations whose *target* was a scratch qubit are the computation; the ones
+ * that targeted something else are the result being copied out, controlled by
+ * the scratch. Replaying the first group backwards, inverted, returns the
+ * scratch to the state it was found in and leaves the second group standing -
+ * which is compute, copy, uncompute, written once here instead of by hand in
+ * every routine that needs a temporary.
+ *
+ * The caveat is the one the idiom always has, and it is why quconst exists: an
+ * operation is only undone correctly if the qubits that controlled it still
+ * hold what they held. A routine that computes into scratch from an input and
+ * then changes that input has broken its own uncomputation, and the quconst
+ * check is what catches the common way of doing that by accident.
+ */
+static void scratch_uncompute(interp *in, size_t from, const qcl_qureg *s)
+{
+    uint64_t smask = 0u;
+    for (unsigned i = 0; i < s->n; ++i) {
+        smask |= UINT64_C(1) << s->qubits[i];
+    }
+
+    /* Newest first. The inverses are not themselves logged: they cancel the
+     * operations they undo, and recording both would leave an enclosing scratch
+     * to undo a pair that already sums to nothing. */
+    const int saved_logging = in->logging;
+    in->logging = 0;
+
+    for (size_t i = in->log.n; i-- > from;) {
+        if (((smask >> in->log.ops[i].target) & 1u) == 0u) {
+            continue;
+        }
+        qs_real inverse[8];
+        dagger(in->log.ops[i].m, inverse);
+        (void)emit_raw(in, inverse, in->log.ops[i].target, in->log.ops[i].mask);
+    }
+    in->logging = saved_logging;
+
+    /* Keep what wrote elsewhere, drop what has just been undone, so that an
+     * enclosing scratch sees exactly the operations that still stand. */
+    size_t write = from;
+    for (size_t i = from; i < in->log.n; ++i) {
+        if (((smask >> in->log.ops[i].target) & 1u) == 0u) {
+            in->log.ops[write++] = in->log.ops[i];
+        }
+    }
+    in->log.n = write;
+}
+
 static void scope_leave(interp *in)
 {
     while (in->n_symbols > 0u && in->symbols[in->n_symbols - 1u].scope >= in->scope) {
         symbol *s = &in->symbols[in->n_symbols - 1u];
+
+        if (s->is_scratch && in->state != NULL) {
+            scratch_uncompute(in, s->log_mark, &s->value.q);
+            if (in->logging > 0) {
+                in->logging--;
+            }
+            if (in->logging == 0) {
+                in->log.n = 0u;
+            }
+        }
         if (s->value.kind == V_QUREG && s->value.q.owned) {
             qubits_release(in, &s->value.q);
         }
@@ -284,12 +451,30 @@ static void scope_leave(interp *in)
 /* -- gate emission --------------------------------------------------------- */
 
 /*
- * The one place a gate reaches the simulator. Everything above this builds a
- * matrix, a target and a mask; everything below is qsim_core.
+ * The one place a gate reaches the simulator - or does not. While an inverse is
+ * being collected the operation is recorded and not applied; while a scratch
+ * register is live it is both. Nothing above this level knows which.
  */
-static void emit(interp *in, const qs_real m[8], unsigned target, uint64_t mask)
+static int emit_raw(interp *in, const qs_real m[8], unsigned target, uint64_t mask)
 {
+    if (in->capture != NULL) {
+        return trace_push(in->capture, m, target, mask);
+    }
+    if (in->logging && !trace_push(&in->log, m, target, mask)) {
+        return 0;
+    }
     qsim_apply_masked_1q(in->state, mask, target, m);
+    return 1;
+}
+
+/*
+ * The ambient control mask is OR'd in here, which is the whole of "invoke this
+ * routine under a quantum condition": the body does not know it is controlled,
+ * and neither does any gate in it.
+ */
+static int emit(interp *in, const qs_real m[8], unsigned target, uint64_t mask)
+{
+    return emit_raw(in, m, target, mask | in->controls);
 }
 
 static void mat_set(qs_real m[8], qs_real a_re, qs_real a_im, qs_real b_re,
@@ -695,25 +880,43 @@ static flow call_gate(interp *in, const qcl_node *n, unsigned which,
             }
         }
 
+        /* A quconst parameter may be a control and never a target: that is
+         * what the qualifier promises the caller, and the promise is worth
+         * nothing unless something checks it. */
+        if ((in->constant & (UINT64_C(1) << q[0])) != 0u) {
+            return fail_at(in, n, "%s would change qubit %u, which was passed "
+                                  "as quconst",
+                           GATES[which].name, q[0]);
+        }
+
+        int ok = 1;
         switch ((builtin_gate)GATES[which].gate) {
         case G_CNOT:
         case G_CPHASE:
             /* QCL names the target first and the control second. */
-            emit(in, m, q[0], UINT64_C(1) << q[1]);
+            ok = emit(in, m, q[0], UINT64_C(1) << q[1]);
             break;
         case G_TOFFOLI:
-            emit(in, m, q[0], (UINT64_C(1) << q[1]) | (UINT64_C(1) << q[2]));
+            ok = emit(in, m, q[0], (UINT64_C(1) << q[1]) | (UINT64_C(1) << q[2]));
             break;
         case G_SWAP:
             /* Three CNOTs: the shape every operation here has is one target and
              * a mask, and a swap is the one gate that does not fit it. */
-            emit(in, m, q[0], UINT64_C(1) << q[1]);
-            emit(in, m, q[1], UINT64_C(1) << q[0]);
-            emit(in, m, q[0], UINT64_C(1) << q[1]);
+            if ((in->constant & (UINT64_C(1) << q[1])) != 0u) {
+                return fail_at(in, n, "Swap would change qubit %u, which was "
+                                      "passed as quconst",
+                               q[1]);
+            }
+            ok = emit(in, m, q[0], UINT64_C(1) << q[1])
+                 && emit(in, m, q[1], UINT64_C(1) << q[0])
+                 && emit(in, m, q[0], UINT64_C(1) << q[1]);
             break;
         default:
-            emit(in, m, q[0], 0u);
+            ok = emit(in, m, q[0], 0u);
             break;
+        }
+        if (!ok) {
+            return fail_at(in, n, "out of memory recording an operation");
         }
     }
     return FLOW_NORMAL;
@@ -753,7 +956,10 @@ static flow call_routine(interp *in, const qcl_node *site, const qcl_node *routi
      */
     const unsigned saved_scope = in->scope;
     const unsigned saved_symbols = in->n_symbols;
+    const uint64_t saved_constant = in->constant;
+    const int saved_kind = in->routine_kind;
     in->scope++;
+    in->routine_kind = routine->subkind;
 
     unsigned i = 0u;
     for (const qcl_node *param = routine->list; param != NULL; param = param->next) {
@@ -779,9 +985,18 @@ static flow call_routine(interp *in, const qcl_node *site, const qcl_node *routi
             bound.q.qubits = copy;
             bound.q.owned = 0;
         }
+        /* quconst qubits are readable and controllable, never writable. */
+        if ((qcl_type)param->subkind == TY_QUCONST && bound.kind == V_QUREG) {
+            for (unsigned k = 0; k < bound.q.n; ++k) {
+                in->constant |= UINT64_C(1) << bound.q.qubits[k];
+            }
+        }
+
         if (symbol_define(in, param->text, bound, 0) == NULL) {
             in->n_symbols = saved_symbols;
             in->scope = saved_scope;
+            in->constant = saved_constant;
+            in->routine_kind = saved_kind;
             return fail_at(in, site, "out of memory");
         }
     }
@@ -802,6 +1017,8 @@ static flow call_routine(interp *in, const qcl_node *site, const qcl_node *routi
     }
     in->n_symbols = saved_symbols;
     in->scope = saved_scope;
+    in->constant = saved_constant;
+    in->routine_kind = saved_kind;
 
     if (f == FLOW_ERROR) {
         return FLOW_ERROR;
@@ -1037,8 +1254,18 @@ static flow exec_declaration(interp *in, const qcl_node *n)
         }
     }
 
-    if (symbol_define(in, n->text, value, (int)n->ival) == NULL) {
+    symbol *defined = symbol_define(in, n->text, value, (int)n->ival);
+    if (defined == NULL) {
         return fail_at(in, n, "out of memory");
+    }
+
+    /* A scratch register starts recording, and dying stops it. Recording is off
+     * the rest of the time so that a long program does not keep every gate it
+     * ever ran. */
+    if (type == TY_QUSCRATCH) {
+        defined->is_scratch = 1;
+        defined->log_mark = in->log.n;
+        in->logging++;
     }
     return FLOW_NORMAL;
 }
@@ -1089,6 +1316,33 @@ static flow exec_statement(interp *in, const qcl_node *n)
         if (eval_expr(in, n->a, &cond) == FLOW_ERROR) {
             return FLOW_ERROR;
         }
+
+        /*
+         * A condition that is a quantum register is not a branch: it is a
+         * control. The body runs unconditionally, with every operation in it
+         * carrying the register's qubits as extra controls - which is QCL's way
+         * of saying "do this where c is 1", and the reason an operator can be
+         * invoked conditionally without being written twice.
+         */
+        if (cond.kind == V_QUREG) {
+            if (n->c != NULL) {
+                value_dispose(&cond);
+                return fail_at(in, n, "a quantum condition has no else: the body "
+                                      "runs on the part of the state where the "
+                                      "control is 1, and there is nowhere to put "
+                                      "the other half");
+            }
+            const uint64_t saved = in->controls;
+            for (unsigned i = 0; i < cond.q.n; ++i) {
+                in->controls |= UINT64_C(1) << cond.q.qubits[i];
+            }
+            value_dispose(&cond);
+
+            const flow f = exec_statement(in, n->b);
+            in->controls = saved;
+            return f;
+        }
+
         const int taken = truthy(&cond);
         value_dispose(&cond);
 
@@ -1233,6 +1487,19 @@ static flow exec_statement(interp *in, const qcl_node *n)
         if (in->state == NULL) {
             return fail_at(in, n, "there is nothing to measure");
         }
+        /* An operator is unitary and a qufunct is a permutation; either would
+         * stop being invertible the moment it measured, and `!` on it would
+         * then be a lie rather than an error. */
+        if (in->routine_kind == R_OPERATOR || in->routine_kind == R_QUFUNCT) {
+            return fail_at(in, n, "an %s cannot measure: it has to stay "
+                                  "invertible",
+                           in->routine_kind == R_OPERATOR ? "operator"
+                                                          : "qufunct");
+        }
+        if (in->capture != NULL) {
+            return fail_at(in, n, "a measurement cannot be inverted, so it "
+                                  "cannot appear under '!'");
+        }
         qcl_value target;
         if (eval_expr(in, n->a, &target) == FLOW_ERROR) {
             return FLOW_ERROR;
@@ -1283,7 +1550,7 @@ static flow exec_statement(interp *in, const qcl_node *n)
             if (qsim_measure(in->state, q) != 0) {
                 qs_real m[8];
                 gate_matrix(G_NOT, QS_C(0.0), m);
-                emit(in, m, q, 0u);
+                (void)emit(in, m, q, 0u);
             }
         }
         value_dispose(&target);
@@ -1303,10 +1570,44 @@ static flow exec_statement(interp *in, const qcl_node *n)
 
     case N_CALL_STMT: return eval_call(in, n->a, NULL, 1);
 
-    case N_INVERSE:
-        return fail_at(in, n,
-                       "'!' needs the operation trace, which is the next thing "
-                       "to be written");
+    case N_INVERSE: {
+        if (in->state == NULL) {
+            return fail_at(in, n, "there is no register to act on");
+        }
+
+        /*
+         * Collect what the call would do without doing it, then replay it
+         * backwards with every matrix conjugate-transposed. The call may be a
+         * routine of any depth, may itself contain an inverse, and may be under
+         * a quantum condition; none of that needs handling here, because the
+         * ambient control mask was already folded into each operation when it
+         * was recorded.
+         */
+        qcl_trace captured;
+        memset(&captured, 0, sizeof captured);
+
+        qcl_trace *saved_capture = in->capture;
+        in->capture = &captured;
+        const flow f = eval_call(in, n->a, NULL, 1);
+        in->capture = saved_capture;
+
+        if (f == FLOW_ERROR) {
+            trace_release(&captured);
+            return FLOW_ERROR;
+        }
+
+        for (size_t i = captured.n; i-- > 0u;) {
+            qs_real inverse[8];
+            dagger(captured.ops[i].m, inverse);
+            if (!emit_raw(in, inverse, captured.ops[i].target,
+                          captured.ops[i].mask)) {
+                trace_release(&captured);
+                return fail_at(in, n, "out of memory inverting an operation");
+            }
+        }
+        trace_release(&captured);
+        return FLOW_NORMAL;
+    }
 
     default:
         return fail_at(in, n, "this statement cannot be run");
@@ -1345,6 +1646,7 @@ qcl_status qcl_run(qcl_program *p, qsim_state *s, qcl_output_fn out, void *ctx,
     in.scope = 1u;
     scope_leave(&in);
     qsim_plat_free(in.symbols);
+    trace_release(&in.log);
 
     p->peak_qubits = in.live_peak;
 

@@ -532,7 +532,7 @@ deliberate decision rather than an oversight:
 | 3 | ESP-IDF port, L2MEM/PSRAM placement, console | **deferred**, see below |
 | 4 | unrolling, dual-core split, SIMD, diagonal fast path | **fast paths and the multi-core split done**; SIMD waits for the target |
 | 5 | numerical verification against Qiskit, error study, benchmarks | **done** |
-| 6 | QCL-style interpreter | **in progress**: the language runs; `!`, controls and uncomputation next |
+| 6 | QCL-style interpreter | **in progress**: the language runs, including inverse, quantum control and uncomputation; a REPL is left |
 
 **The work order is now 2, 4, 5, 3.** Development continues on the host and the ESP32-P4 port
 comes after the kernel and the error study, not before them. The phase *numbers* are left
@@ -558,9 +558,32 @@ Phase 6, in increments. What runs today: the classical language in full - `int`,
 slicing (`q[2..5]`), concatenation (`a & b`), the standard gates, `measure`, `reset` and
 `dump`. `examples/` holds programs the suite runs.
 
-What is not in yet: `!` for inverse application, invocation under controls, `quscratch` and
-its automatic uncomputation, and the `operator`/`qufunct` distinction being enforced. The
-parser accepts all of it; the evaluator refuses what it cannot yet do, by name.
+And the three features the language exists for: `!` for inverse application, invocation under
+a quantum condition, and `quscratch` with automatic uncomputation. `quconst` is enforced - a
+routine that writes a qubit it promised only to read is stopped - and an `operator` or
+`qufunct` that measures is stopped too, since either would stop being invertible and `!` on it
+would then be a lie rather than an error.
+
+Still to come: a REPL, which the phase 3 console makes natural, and the `quvoid` promise
+(that an argument arrives at |0>) being checked rather than documented.
+
+### How a quantum condition reads
+
+`if` on a classical value branches. `if` on a quantum register *controls*: the body runs, with
+every operation in it carrying that register's qubits as extra controls. It is the same
+keyword because it is the same idea one level down, and it means a routine serves as its own
+controlled form without being written twice:
+
+```qcl
+operator spin(qureg r) { H(r[0]); Rz(0.7, r[0]); }
+
+spin(t);              // unconditionally
+if (c) { spin(t); }   // and controlled by c, with spin unchanged
+```
+
+There is no `else` on a quantum condition, and asking for one is an error rather than a
+silently ignored branch: the body runs on the part of the state where the control is 1, and
+there is nowhere to put the other half.
 
 Divergences from Oemer's QCL, all of them deliberate:
 
@@ -589,6 +612,19 @@ would otherwise each need a compiler pass are transformations on the list of the
 | invoke a routine under controls | OR the extra controls into every mask |
 | `quscratch` uncomputation | keep the trace, apply its inverse when the scratch dies |
 
+Uncomputation is the one that needed a rule rather than a transformation. Everything emitted
+while a scratch register is live is logged; when it dies, the operations whose *target* was a
+scratch qubit are replayed backwards and inverted, and the ones that targeted something else -
+the result being copied out under the scratch's control - are left standing. That is compute,
+copy, uncompute, written once in the interpreter instead of by hand in every routine that
+needs a temporary.
+
+Its caveat is the one that idiom always has, and it is why `quconst` exists: an operation is
+only undone correctly if the qubits that controlled it still hold what they held. A routine
+that computes into scratch from an input and then changes that input has broken its own
+uncomputation, and the `quconst` check is what catches the common way of doing that by
+accident.
+
 No table of per-gate inverses, no special case per gate for controlled invocation. A gate's
 inverse is arithmetic on eight numbers, and a controlled routine is a bitwise OR. SWAP is the
 one gate that does not fit the shape, so in a traced context it becomes its three CNOTs, which
@@ -612,6 +648,19 @@ trace.**
 | `!op`, apply the inverse | walk it backwards, conjugate-transpose each matrix |
 | invoke a routine under controls | OR the extra controls into every mask |
 | `quscratch` uncomputation | keep the trace, apply its inverse when the scratch dies |
+
+Uncomputation is the one that needed a rule rather than a transformation. Everything emitted
+while a scratch register is live is logged; when it dies, the operations whose *target* was a
+scratch qubit are replayed backwards and inverted, and the ones that targeted something else -
+the result being copied out under the scratch's control - are left standing. That is compute,
+copy, uncompute, written once in the interpreter instead of by hand in every routine that
+needs a temporary.
+
+Its caveat is the one that idiom always has, and it is why `quconst` exists: an operation is
+only undone correctly if the qubits that controlled it still hold what they held. A routine
+that computes into scratch from an input and then changes that input has broken its own
+uncomputation, and the `quconst` check is what catches the common way of doing that by
+accident.
 
 No table of per-gate inverses, no special case per gate for controlled invocation, no
 compiler pass. A gate's inverse is arithmetic on eight numbers, and a controlled routine is a
